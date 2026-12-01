@@ -47,6 +47,20 @@ CREATE TABLE IF NOT EXISTS loans (      -- check-outs made through Gear Desk, fo
     returned_ts TEXT
 );
 CREATE TABLE IF NOT EXISTS reminders_sent (key TEXT PRIMARY KEY, ts TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS kits (       -- named bundles: "FX6 kit" = body + batteries + lens + media
+    name TEXT PRIMARY KEY,
+    aliases TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS kit_items (kit TEXT NOT NULL REFERENCES kits(name), tag TEXT NOT NULL, PRIMARY KEY (kit, tag));
+CREATE TABLE IF NOT EXISTS repairs (    -- damage reports; open until marked fixed
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tag TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    reported_by TEXT NOT NULL DEFAULT '',
+    ext_id TEXT,                     -- repair event id in AssetTiger, if any
+    ts TEXT NOT NULL,
+    fixed_ts TEXT
+);
 CREATE TABLE IF NOT EXISTS shoots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -71,7 +85,35 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Columns added after a database may already exist on disk."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(bookings)")}
+    if "shoot_id" not in cols:
+        conn.execute("ALTER TABLE bookings ADD COLUMN shoot_id INTEGER")
+    conn.commit()
+
+
+def load_kits(conn: sqlite3.Connection, path: str | Path, known_tags: set[str] | None = None) -> list[str]:
+    """Load kits from JSON: {"FX6 kit": {"aliases": ["fx6 package"], "items": ["GD-0001", ...]}}.
+    Tags the inventory doesn't have are skipped and returned, so a typo can't make a kit silently shrink."""
+    import json
+    skipped = []
+    data = json.loads(Path(path).read_text())
+    for name, k in data.items():
+        conn.execute("INSERT INTO kits (name, aliases) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET aliases=excluded.aliases",
+                     (name, ",".join(k.get("aliases", []))))
+        conn.execute("DELETE FROM kit_items WHERE kit=?", (name,))
+        for tag in k["items"]:
+            if known_tags is not None and tag not in known_tags:
+                skipped.append(f"{name}: {tag}")
+                continue
+            conn.execute("INSERT OR IGNORE INTO kit_items (kit, tag) VALUES (?, ?)", (name, tag))
+    conn.commit()
+    return skipped
 
 
 def load_inventory_csv(conn: sqlite3.Connection, csv_path: str | Path) -> int:

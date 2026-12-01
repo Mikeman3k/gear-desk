@@ -46,6 +46,17 @@ class Inventory:
     def cancel_reservation(self, asset: dict, ext_id) -> str | None:
         raise NotImplementedError
 
+    def mark_repair(self, asset: dict, note: str) -> tuple[str | None, str | None]:
+        """Take an asset out of service. Return (error, external repair-event id)."""
+        raise NotImplementedError
+
+    def mark_fixed(self, asset: dict, ext_id) -> str | None:
+        raise NotImplementedError
+
+    def person_email(self, name: str) -> str | None:
+        """Email for a person in the inventory system, used to find them in Slack."""
+        return None
+
 
 class SQLiteInventory(Inventory):
     def __init__(self, conn: sqlite3.Connection):
@@ -77,6 +88,16 @@ class SQLiteInventory(Inventory):
         return None, None
 
     def cancel_reservation(self, asset, ext_id):
+        return None
+
+    def mark_repair(self, asset, note):
+        self.conn.execute("UPDATE assets SET status='repair', holder=NULL, shoot_id=NULL WHERE tag=?", (asset["tag"],))
+        self.conn.commit()
+        return None, None
+
+    def mark_fixed(self, asset, ext_id):
+        self.conn.execute("UPDATE assets SET status='in' WHERE tag=? AND status='repair'", (asset["tag"],))
+        self.conn.commit()
         return None
 
 
@@ -145,7 +166,7 @@ class AssetTigerClient:
         return self._request("DELETE", f"{self.prefix}{path}")
 
 
-_STATUS = {"Available": "in", "Checkout": "out", "Repair": "repair", "Broken": "repair"}
+_STATUS = {"Available": "in", "Checkout": "out", "Repair": "repair", "UnderRepair": "repair", "Broken": "repair"}
 
 
 class AssetTigerInventory(Inventory):
@@ -160,6 +181,7 @@ class AssetTigerInventory(Inventory):
         self.cache_seconds, self.page_size = cache_seconds, page_size
         self._cache: tuple[float, list[dict]] | None = None
         self._people: dict[str, int] | None = None
+        self._emails: dict[str, str] | None = None
 
     def rows(self) -> list[dict]:
         if self._cache and time.time() - self._cache[0] < self.cache_seconds:
@@ -191,7 +213,7 @@ class AssetTigerInventory(Inventory):
 
     def _person_ref(self, person: str) -> int | None:
         if self._people is None:
-            people, offset = {}, 0
+            people, emails, offset = {}, {}, 0
             while True:
                 r = self.client.get("/persons", offset=offset, limit=self.page_size)
                 batch = r.get("data") or []
@@ -199,10 +221,12 @@ class AssetTigerInventory(Inventory):
                     name = (p.get("name") or p.get("fullName") or p.get("personName") or "").strip()
                     if name:
                         people[name.lower()] = p.get("refId")
+                        if p.get("email"):
+                            emails[name.lower()] = p["email"]
                 offset += len(batch)
                 if not batch or offset >= (r.get("totalRecords") or 0):
                     break
-            self._people = people
+            self._people, self._emails = people, emails
         key = person.strip().lower()
         key = self.people_map.get(key, person).strip().lower()
         if key in self._people:
@@ -266,6 +290,29 @@ class AssetTigerInventory(Inventory):
         if r.get("success") is False:
             return f"AssetTiger refused the reservation of {asset['tag']}: {r.get('message')}", None
         return None, str((r.get("data") or {}).get("refId") or "") or None
+
+    def mark_repair(self, asset, note):
+        body = {"date1": date.today().isoformat(), "notes": (note or "reported via Gear Desk")[:1000]}
+        try:
+            r = self.client.post(f"/assets/{asset['ref_id']}/events/repair/add", body)
+        except AssetTigerError as e:
+            return f"AssetTiger refused to mark {asset['tag']} for repair: {e}", None
+        self._cache = None
+        return None, str((r.get("data") or {}).get("refId") or "") or None
+
+    def mark_fixed(self, asset, ext_id):
+        if not ext_id:
+            return f"I don't have the AssetTiger repair record for {asset['tag']}; close the repair on the AssetTiger site"
+        try:
+            self.client.post(f"/assets/{asset['ref_id']}/events/repair/{ext_id}/update", {"date2": date.today().isoformat()})
+        except AssetTigerError as e:
+            return f"AssetTiger refused to close the repair on {asset['tag']}: {e}"
+        self._cache = None
+        return None
+
+    def person_email(self, name):
+        self._person_ref(name)  # loads the people list
+        return (self._emails or {}).get((self.people_map.get(name.strip().lower(), name)).strip().lower())
 
     def cancel_reservation(self, asset, ext_id):
         if not ext_id:

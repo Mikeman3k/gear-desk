@@ -68,7 +68,8 @@ def test_log_shoot_creates_folder(tmp_path):
 
 def test_bad_date_rejected(tmp_path):
     c = make()
-    assert "error" in tools.log_shoot(c, "x", "next friday", shoots_dir=tmp_path)
+    assert "error" in tools.log_shoot(c, "x", "sometime soon", shoots_dir=tmp_path)
+    assert "shoot_id" in tools.log_shoot(c, "x", "next friday", shoots_dir=tmp_path)  # the code reads day words
 
 
 def test_sloppy_model_arguments_are_cleaned():

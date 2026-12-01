@@ -21,7 +21,8 @@ sys.path.insert(0, str(ROOT))
 
 from gear_desk import schedule, tools  # noqa: E402
 from gear_desk.agent import Agent  # noqa: E402
-from gear_desk.db import connect, load_inventory_csv  # noqa: E402
+from gear_desk.db import connect, load_inventory_csv, load_kits  # noqa: E402
+from gear_desk import photo  # noqa: E402
 
 TODAY = date(2026, 12, 1)
 
@@ -29,9 +30,12 @@ TODAY = date(2026, 12, 1)
 def run_case(case: dict, model: str | None) -> dict:
     conn = connect(":memory:")
     load_inventory_csv(conn, ROOT / "data" / "sample_inventory.csv")
+    load_kits(conn, ROOT / "data" / "kits.json")
     for action, tag, person, *rest in case.get("setup", []):
         if action == "reserve":
             schedule.reserve(conn, [tag], person, rest[0], today=TODAY)
+        elif action == "repair":
+            schedule.report_damage(conn, [tag], "setup", person, today=TODAY)
         elif action == "out":
             tools.check_out(conn, [tag], person, today=TODAY)
         else:
@@ -40,7 +44,11 @@ def run_case(case: dict, model: str | None) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         agent = Agent(conn, model=model, shoots_dir=tmp)
         t0 = time.time()
-        reply, trace = agent.handle(case["text"], case["user"], today=TODAY)
+        text = case["text"]
+        if case.get("photo_tags"):  # what the Slack app adds after reading a barcode photo
+            rows = {r["tag"]: r for r in tools.inv_of(conn).rows()}
+            text = photo.annotate(text, [rows[t] for t in case["photo_tags"]], [])
+        reply, trace = agent.handle(text, case["user"], today=TODAY, history=case.get("history"))
         secs = round(time.time() - t0, 1)
         fails = []
         for tag, (status, holder) in case.get("expect_state", {}).items():
@@ -65,6 +73,9 @@ def run_case(case: dict, model: str | None) -> dict:
             l = conn.execute("SELECT due FROM loans WHERE tag=? AND returned_ts IS NULL", (tag,)).fetchone()
             if not l or l["due"] != due:
                 fails.append(f"{tag} due {l['due'] if l else None} != {due}")
+        for tag in case.get("expect_repair", []):
+            if conn.execute("SELECT status FROM assets WHERE tag=?", (tag,)).fetchone()["status"] != "repair":
+                fails.append(f"{tag} not marked for repair")
         if "expect_shoot" in case:
             s = conn.execute("SELECT * FROM shoots").fetchone()
             exp = case["expect_shoot"]

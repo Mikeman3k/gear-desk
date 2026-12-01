@@ -94,6 +94,37 @@ def find_assets(inv, query: str, limit: int = 8) -> list[dict]:
     return hits[:limit]
 
 
+KIT_WORDS = {"kit", "package", "bundle", "set"}
+
+
+def find_kit(conn, query: str) -> dict | None:
+    """A kit named by its name or alias ("fx6 kit", "audio kit"). Plain asset names never match a kit."""
+    q = _norm(query)
+    toks = set(re.findall(r"[a-z0-9]+", query.lower())) - {"the", "a", "an", "my", "our"}
+    for k in conn.execute("SELECT * FROM kits"):
+        names = [k["name"], *[a for a in k["aliases"].split(",") if a]]
+        if q in {_norm(n) for n in names}:
+            return _kit(conn, k["name"])
+        if toks & KIT_WORDS:
+            for n in names:
+                if (toks - KIT_WORDS) and (toks - KIT_WORDS) <= set(re.findall(r"[a-z0-9]+", n.lower())):
+                    return _kit(conn, k["name"])
+    return None
+
+
+def _kit(conn, name: str) -> dict:
+    return {"name": name, "tags": [r["tag"] for r in conn.execute("SELECT tag FROM kit_items WHERE kit=? ORDER BY tag", (name,))]}
+
+
+def _tags_for(inv, items) -> set[str]:
+    """Tags named by a list of items (for 'without the batteries' / 'missing card 3')."""
+    tags = set()
+    for i in clean_items(items or []):
+        hits = find_assets(inv, i, limit=50)
+        tags |= {h["tag"] for h in hits}
+    return tags
+
+
 def _describe(a: dict) -> str:
     if a["status"] == "in":
         return f"{a['tag']} {a['name']} (available)"
@@ -174,7 +205,10 @@ def _pick_unit(inv, item: str, want: str, person: str = "", ok=None) -> tuple[di
 
 
 def check_out(inv, items: list[str], person: str, shoot_id: int | None = None, note: str = "",
-              due=None, slack_user: str | None = None, today: date | None = None) -> dict:
+              due=None, slack_user: str | None = None, today: date | None = None, without=None,
+              dry_run: bool = False) -> dict:
+    """dry_run=True resolves everything and reports what WOULD be checked out, writing nothing
+    (used for the Slack confirmation buttons)."""
     inv = inv_of(inv)
     today = today or date.today()
     done, problems = [], []
@@ -185,8 +219,10 @@ def check_out(inv, items: list[str], person: str, shoot_id: int | None = None, n
         return {"summary": f"I couldn't read the return date {due!r}. Nothing was changed.", "checked_out": [], "problems": []}
     if due_d and due_d < today:
         return {"summary": f"The return date {bk.fmt_day(due_d)} is in the past. Nothing was changed.", "checked_out": [], "problems": []}
+    explicit_due = bool(due_d)
     due_d = due_d or bk.default_due(today)
     pmap = getattr(inv, "people_map", {})
+    latest_due = [due_d]
 
     def conflict(u):
         """None if this unit is free from today until it's due back; else why not."""
@@ -197,7 +233,51 @@ def check_out(inv, items: list[str], person: str, shoot_id: int | None = None, n
                        if date.fromisoformat(r["start"]) > today else ""))
         return None
 
+    rows = {r["tag"]: r for r in inv.rows()}
+    skip = _tags_for(inv, without)
+    planned: list[str] = []
+
+    def take(asset, mine=None):
+        if dry_run:
+            planned.append(asset["tag"])
+            done.append(f"{asset['tag']} {asset['name']}")
+            return
+        loan_due = due_d
+        if mine and not explicit_due:  # reserved for a shoot: due back the day after the last reserved day
+            loan_due = max(due_d, date.fromisoformat(mine["end"]) + timedelta(days=1))
+        latest_due.append(loan_due)
+        failure = inv.mark_out(asset, person, shoot_id or (mine["shoot_id"] if mine and "shoot_id" in mine.keys() else None),
+                               note, due=loan_due.isoformat(), override=bool(mine))
+        if failure:
+            problems.append({"item": asset["tag"], "error": failure})
+            return
+        if mine:
+            inv.cancel_reservation(asset, mine["ext_id"])  # the reservation became this check-out
+            inv.conn.execute("UPDATE bookings SET status='done' WHERE id=?", (mine["id"],))
+        bk.record_loan(inv.conn, asset["tag"], person, slack_user, loan_due)
+        done.append(f"{asset['tag']} {asset['name']}")
+
     for item in clean_items(items):
+        kit = find_kit(inv.conn, item)
+        if kit:  # all or nothing: a kit missing a piece doesn't go out half-packed by accident
+            members = [rows[t] for t in kit["tags"] if t in rows and t not in skip]
+            mine_by_tag = {t: bk.own_booking(inv.conn, person, {t}, today, pmap) for t in kit["tags"]}
+            blockers = []
+            for m in members:
+                if m["status"] != "in":
+                    blockers.append(f"{m['tag']} {m['name']} is {m['status']}" + (f" with {m['holder']}" if m["holder"] else ""))
+                elif not mine_by_tag.get(m["tag"]):
+                    why = conflict(m)
+                    if why:
+                        blockers.append(why)
+            if blockers:
+                first = next(m for m in members if any(b.startswith(m["tag"]) for b in blockers))
+                problems.append({"item": item, "error": f"The {kit['name']} can't go out complete: " + "; ".join(blockers)
+                                 + f". Nothing from the kit was checked out. Say \"check out the {kit['name']} without {first['tag']}\" to take the rest"})
+                continue
+            for m in members:
+                take(m, mine_by_tag.get(m["tag"]))
+            continue
         hits = find_assets(inv, item, limit=1000)
         mine = bk.own_booking(inv.conn, person, {h["tag"] for h in hits}, today, pmap)
         if mine:  # they reserved one of these for today: hand them that exact unit
@@ -217,28 +297,54 @@ def check_out(inv, items: list[str], person: str, shoot_id: int | None = None, n
             if why:
                 problems.append({"item": item, "error": why})
                 continue
-        failure = inv.mark_out(asset, person, shoot_id, note, due=due_d.isoformat(), override=bool(mine))
-        if failure:
-            problems.append({"item": item, "error": failure})
-            continue
-        if mine:
-            inv.cancel_reservation(asset, mine["ext_id"])  # the reservation became this check-out
-            inv.conn.execute("UPDATE bookings SET status='done' WHERE id=?", (mine["id"],))
-        bk.record_loan(inv.conn, asset["tag"], person, slack_user, due_d)
-        done.append(f"{asset['tag']} {asset['name']}")
-    out = {"summary": _summarize("Checked out to " + person, done, problems), "checked_out": done, "to": person,
+        take(asset, mine)
+    lead = ("Ready to check out to " if dry_run else "Checked out to ") + person
+    out = {"summary": _summarize(lead, done, problems), "checked_out": [] if dry_run else done, "to": person,
            "problems": problems}
+    if dry_run:
+        out["planned"] = planned
+        out["planned_names"] = done
     if done:
-        out["summary"] += f" Due back {bk.fmt_day(due_d, today)}."
-        out["due"] = due_d.isoformat()
+        last = max(latest_due)
+        out["summary"] += f" Due back {bk.fmt_day(last, today)}."
+        out["due"] = last.isoformat()
     return out
 
 
-def check_in(inv, items: list[str], person: str, note: str = "") -> dict:
+def check_in(inv, items: list[str], person: str, note: str = "", missing=None) -> dict:
+    """missing: pieces of a returned kit that did NOT come back; they stay out and get flagged."""
     inv = inv_of(inv)
-    done, problems = [], []
+    done, problems, notify = [], [], []
     note = "" if str(note).strip().lower() in {"none", "null"} else str(note or "")
+    rows = {r["tag"]: r for r in inv.rows()}
+    lost = _tags_for(inv, missing)
+
+    def give_back(asset):
+        failure = inv.mark_in(asset, person, note)
+        if failure:
+            problems.append({"item": asset["tag"], "error": failure})
+            return
+        bk.close_loan(inv.conn, asset["tag"])
+        done.append(f"{asset['tag']} {asset['name']}")
+
     for item in clean_items(items):
+        kit = find_kit(inv.conn, item)
+        if kit:
+            members = [rows[t] for t in kit["tags"] if t in rows]
+            out_now = [m for m in members if m["status"] == "out"]
+            if not out_now:
+                problems.append({"item": item, "error": f"Nothing from the {kit['name']} is checked out"})
+                continue
+            for m in out_now:
+                if m["tag"] in lost:
+                    continue
+                give_back(m)
+            gone = [m for m in out_now if m["tag"] in lost]
+            if gone:
+                names = ", ".join(f"{m['tag']} {m['name']}" for m in gone)
+                problems.append({"item": item, "error": f"Still out, flagged as missing from the {kit['name']}: {names}"})
+                notify.append({"to": "manager", "text": f"{person} returned the {kit['name']} without {names}."})
+            continue
         asset, err = _pick_unit(inv, item, "out", person)
         if err:
             problems.append(err)
@@ -246,14 +352,12 @@ def check_in(inv, items: list[str], person: str, note: str = "") -> dict:
         if asset["status"] != "out":
             problems.append({"item": item, "error": f"{asset['tag']} {asset['name']} is not checked out; it is already on the shelf, so nothing was checked in"})
             continue
-        failure = inv.mark_in(asset, person, note)
-        if failure:
-            problems.append({"item": item, "error": failure})
-            continue
-        bk.close_loan(inv.conn, asset["tag"])
-        done.append(f"{asset['tag']} {asset['name']}")
-    return {"summary": _summarize("Checked in from " + person, done, problems), "checked_in": done, "by": person,
-            "problems": problems}
+        give_back(asset)
+    out = {"summary": _summarize("Checked in from " + person, done, problems), "checked_in": done, "by": person,
+           "problems": problems}
+    if notify:
+        out["notify"] = notify
+    return out
 
 
 def who_has(inv, query: str = "") -> dict:
@@ -270,11 +374,10 @@ def who_has(inv, query: str = "") -> dict:
 
 
 def log_shoot(inv, title: str, shoot_date: str, location: str = "", crew: str = "", notes: str = "",
-              created_by: str = "", shoots_dir: str | Path = "shoots") -> dict:
-    try:
-        d = date.fromisoformat(shoot_date)
-    except ValueError:
-        return {"error": f"shoot_date must be YYYY-MM-DD, got {shoot_date!r}"}
+              created_by: str = "", shoots_dir: str | Path = "shoots", today: date | None = None) -> dict:
+    d = bk.parse_day(shoot_date, today or date.today())
+    if not d:
+        return {"error": f"I couldn't read the shoot date {shoot_date!r}"}
     slug = re.sub(r"[^A-Za-z0-9]+", "-", title).strip("-")[:60] or "Shoot"
     folder = Path(shoots_dir) / f"{d.isoformat()}_{slug}"
     for sub in SHOOT_SUBFOLDERS:
@@ -288,7 +391,9 @@ def log_shoot(inv, title: str, shoot_date: str, location: str = "", crew: str = 
     (folder / "04_Docs" / "shoot_notes.md").write_text(
         f"# {title}\n\n- Shoot ID: {shoot_id}\n- Date: {d.isoformat()}\n- Location: {location or 'TBD'}\n"
         f"- Crew: {crew or 'TBD'}\n- Logged by: {created_by or 'unknown'}\n\n## Notes\n\n{notes or '(none yet)'}\n")
-    return {"shoot_id": shoot_id, "folder": str(folder), "subfolders": SHOOT_SUBFOLDERS}
+    bits = [title, bk.fmt_day(d)] + ([location] if location else []) + ([f"crew {crew}"] if crew else [])
+    return {"shoot_id": shoot_id, "folder": str(folder), "subfolders": SHOOT_SUBFOLDERS,
+            "summary": f"Shoot logged: {', '.join(bits)}. Folder {folder.name} is ready with " + ", ".join(SHOOT_SUBFOLDERS) + "."}
 
 
 # JSON schemas the model sees (Ollama / OpenAI tool format)
@@ -303,13 +408,31 @@ TOOL_SPECS = [
             "person": {"type": "string", "description": "Who is taking the gear. Default to the Slack user sending the message."},
             "shoot_id": {"type": "integer", "description": "Optional shoot ID from log_shoot"},
             "due": {"type": "string", "description": "When it comes back, in the person's words ('friday', 'tomorrow'). Omit if they didn't say."},
+            "without": {"type": "array", "items": {"type": "string"}, "description": "Pieces to leave out of a kit ('the FX6 kit without the batteries')"},
             "note": {"type": "string"}}, "required": ["items", "person"]}}},
     {"type": "function", "function": {
         "name": "check_in", "description": "Check gear back IN (returned).",
         "parameters": {"type": "object", "properties": {
             "items": {"type": "array", "items": {"type": "string"}},
             "person": {"type": "string", "description": "Who is returning it. Default to the Slack user."},
-            "note": {"type": "string", "description": "Condition notes, e.g. 'battery door loose'"}}, "required": ["items", "person"]}}},
+            "note": {"type": "string", "description": "Condition notes, e.g. 'battery door loose'"},
+            "damaged": {"type": "array", "items": {"type": "string"}, "description": "Returned items that are damaged or not working; describe the problem in note"},
+            "missing": {"type": "array", "items": {"type": "string"}, "description": "Pieces of a kit that did NOT come back"}},
+            "required": ["items", "person"]}}},
+    {"type": "function", "function": {
+        "name": "report_damage", "description": "Report gear as damaged or broken (not being returned right now). Takes it out of service.",
+        "parameters": {"type": "object", "properties": {
+            "items": {"type": "array", "items": {"type": "string"}}, "note": {"type": "string", "description": "What's wrong"},
+            "person": {"type": "string"}}, "required": ["items", "note"]}}},
+    {"type": "function", "function": {
+        "name": "mark_fixed", "description": "Gear that was in repair is fixed and back in service.",
+        "parameters": {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "string"}}}, "required": ["items"]}}},
+    {"type": "function", "function": {
+        "name": "desk_summary", "description": "Today's overview: what's out, overdue, due back today, reserved for today, in repair.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "usage_report", "description": "Which gear is used most, comes back late, or never leaves the shelf.",
+        "parameters": {"type": "object", "properties": {"days": {"type": "integer", "description": "Look-back window, default 90"}}}}},
     {"type": "function", "function": {
         "name": "reserve", "description": "Reserve gear for a FUTURE day ('I need a tripod on Friday'). Picks a unit that is free then.",
         "parameters": {"type": "object", "properties": {
@@ -336,7 +459,9 @@ TOOL_SPECS = [
     {"type": "function", "function": {
         "name": "log_shoot", "description": "Log a shoot and create its standard folder (Footage, Audio, Stills, Docs) with a notes file.",
         "parameters": {"type": "object", "properties": {
-            "title": {"type": "string"}, "shoot_date": {"type": "string", "description": "YYYY-MM-DD"},
-            "location": {"type": "string"}, "crew": {"type": "string"}, "notes": {"type": "string"}},
+            "title": {"type": "string"}, "shoot_date": {"type": "string", "description": "First shoot day, in the person's words or YYYY-MM-DD"},
+            "end_date": {"type": "string", "description": "Last shoot day, only for multi-day shoots"},
+            "location": {"type": "string"}, "crew": {"type": "string"}, "notes": {"type": "string"},
+            "gear": {"type": "array", "items": {"type": "string"}, "description": "Gear or kits to reserve for the shoot, if they named any"}},
             "required": ["title", "shoot_date"]}}},
 ]

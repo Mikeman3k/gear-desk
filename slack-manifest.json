@@ -27,7 +27,9 @@
         "im:read",
         "im:write",
         "users:read",
-        "reactions:write"
+        "reactions:write",
+        "files:read",
+        "users:read.email"
       ]
     }
   },

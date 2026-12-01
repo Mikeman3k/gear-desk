@@ -1,0 +1,36 @@
+{
+  "FX6 kit": {
+    "aliases": [
+      "fx6 package",
+      "a cam kit"
+    ],
+    "items": [
+      "GD-0001",
+      "GD-0018",
+      "GD-0004",
+      "GD-0016"
+    ]
+  },
+  "Interview audio kit": {
+    "aliases": [
+      "audio kit",
+      "sound kit"
+    ],
+    "items": [
+      "GD-0007",
+      "GD-0008",
+      "GD-0009"
+    ]
+  },
+  "Lighting kit": {
+    "aliases": [
+      "light kit",
+      "two light kit"
+    ],
+    "items": [
+      "GD-0010",
+      "GD-0011",
+      "GD-0012"
+    ]
+  }
+}
