@@ -79,7 +79,9 @@ class AssetTigerClient:
         self._access: str | None = None
 
     def _request(self, method: str, path: str, body: dict | None = None, auth: bool = True) -> dict:
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        # AssetTiger's firewall rejects the default Python-urllib user agent with a 403 "Waf block".
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "User-Agent": "gear-desk/0.1 (+https://github.com/Mikeman3k/gear-desk)"}
         if auth:
             if not self._access:
                 self.authorize()
