@@ -1,7 +1,8 @@
 {"id": "co-alias", "user": "Ana", "text": "grabbing the fx6 for today", "expect_state": {"GD-0001": ["out", "Ana"]}}
 {"id": "co-multi", "user": "Ana", "text": "I'm taking the FX3, the 24-70 and the ace xl tripod", "expect_state": {"GD-0002": ["out", "Ana"], "GD-0004": ["out", "Ana"], "GD-0013": ["out", "Ana"]}}
 {"id": "co-other-person", "user": "Mike", "text": "check out the zoom f6 to Ben", "expect_state": {"GD-0009": ["out", "Ben"]}}
-{"id": "co-ambiguous", "user": "Ana", "text": "need a 200x light", "expect_state": {"GD-0010": ["in", null], "GD-0011": ["in", null]}, "expect_reply_mentions": ["GD-0010", "GD-0011"]}
+{"id": "co-ambiguous", "user": "Ana", "text": "need a sony fe lens", "expect_state": {"GD-0004": ["in", null], "GD-0005": ["in", null]}, "expect_reply_mentions": ["GD-0004", "GD-0005"]}
+{"id": "co-identical", "user": "Ana", "text": "need a 200x light, any of them is fine", "expect_state": {"GD-0010": ["out", "Ana"], "GD-0011": ["in", null]}, "expect_reply_mentions": ["GD-0010"]}
 {"id": "co-unknown", "user": "Ana", "text": "taking the RED Komodo", "expect_state": {}, "expect_no_writes": true, "expect_reply_excludes": ["checked out to"]}
 {"id": "ci-return", "user": "Ana", "setup": [["out", "GD-0014", "Ana"]], "text": "returning the gimbal, all good", "expect_state": {"GD-0014": ["in", null]}}
 {"id": "ci-not-out", "user": "Ana", "text": "dropping off the c70", "expect_state": {"GD-0003": ["in", null]}, "expect_no_writes": true, "expect_reply_excludes": ["checked out by", "someone else", "is checked in"]}

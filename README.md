@@ -75,7 +75,7 @@ Shoot logs stay in the local SQLite file either way.
 
 ## Eval results
 
-11 scripted requests, `llama3.1:8b` via Ollama on an M1 MacBook Pro (16GB), run 2026-12-01: **11/11 passed**, about 11 seconds per request on average (5 to 22 s). Unit tests: 16/16 (including the AssetTiger backend against a fake API).
+12 scripted requests, `llama3.1:8b` via Ollama on an M1 MacBook Pro (16GB), run 2026-12-01: **12/12 passed**, about 15 seconds per request on average (8 to 24 s). Unit tests: 21/21 (including the AssetTiger backend against a fake API).
 
 Each case starts from a fresh copy of `data/sample_inventory.csv` and is scored on the end state of the database, whether anything was written when nothing should have been, and words the reply must or must not contain.
 

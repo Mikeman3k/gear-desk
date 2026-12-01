@@ -137,13 +137,43 @@ def _resolve_one(inv, item: str) -> tuple[dict | None, dict | None]:
     return None, {"item": item, "error": "ambiguous", "candidates": [f"{h['tag']} {h['name']} ({h['status']})" for h in hits]}
 
 
+def _same_model(hits: list[dict]) -> bool:
+    """True when every match is the same kind of item (e.g. 8 x 'Crucial X10 8TB SSD'), so any unit will do."""
+    return len(hits) > 1 and len({_norm(h["name"]) for h in hits}) == 1
+
+
+def _pick_unit(inv, item: str, want: str, person: str = "") -> tuple[dict | None, dict | None]:
+    """Resolve an item; if it names several identical units, the code picks one instead of asking.
+    want='in' for check-out (lowest-tagged available unit), want='out' for check-in (a unit this person has)."""
+    asset, err = _resolve_one(inv, item)
+    if not err or err.get("error") != "ambiguous":
+        return asset, err
+    hits = find_assets(inv, item, limit=1000)
+    if not _same_model(hits):
+        return None, err
+    units = sorted((h for h in hits if h["status"] == want), key=lambda h: h["tag"])
+    if want == "out" and len(units) > 1:
+        mapped = getattr(inv, "people_map", {}).get(person.strip().lower(), person)
+        mine = [h for h in units if (h["holder"] or "").strip().lower() in {person.strip().lower(), mapped.strip().lower()}]
+        if len(mine) >= 1:
+            units = mine
+        else:
+            return None, {"item": item, "error": "ambiguous",
+                          "candidates": [f"{h['tag']} {h['name']} (with {h['holder']})" for h in units]}
+    if units:
+        return units[0], None
+    label = hits[0]["name"]
+    state = "available" if want == "in" else "checked out"
+    return None, {"item": item, "error": f"none of the {len(hits)} {label} units are {state}"}
+
+
 def check_out(inv, items: list[str], person: str, shoot_id: int | None = None, note: str = "") -> dict:
     inv = inv_of(inv)
     done, problems = [], []
     shoot_id = clean_shoot_id(inv.conn, shoot_id)
     note = "" if str(note).strip().lower() in {"none", "null"} else str(note or "")
     for item in clean_items(items):
-        asset, err = _resolve_one(inv, item)
+        asset, err = _pick_unit(inv, item, "in")
         if err:
             problems.append(err)
             continue
@@ -165,7 +195,7 @@ def check_in(inv, items: list[str], person: str, note: str = "") -> dict:
     done, problems = [], []
     note = "" if str(note).strip().lower() in {"none", "null"} else str(note or "")
     for item in clean_items(items):
-        asset, err = _resolve_one(inv, item)
+        asset, err = _pick_unit(inv, item, "out", person)
         if err:
             problems.append(err)
             continue

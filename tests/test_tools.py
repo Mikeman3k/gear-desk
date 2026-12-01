@@ -21,8 +21,16 @@ def test_exact_tag_and_alias():
 
 def test_ambiguous_items_are_not_guessed():
     c = make()
-    r = tools.check_out(c, ["200x"], "Ana")
+    r = tools.check_out(c, ["sony fe"], "Ana")  # two different lenses
     assert r["checked_out"] == [] and r["problems"][0]["error"] == "ambiguous"
+
+
+def test_identical_units_are_picked_not_asked():
+    c = make()
+    assert tools.check_out(c, ["200x"], "Ana")["checked_out"] == ["GD-0010 Aputure Amaran 200x"]
+    assert tools.check_out(c, ["200x"], "Ben")["checked_out"] == ["GD-0011 Aputure Amaran 200x"]
+    r = tools.check_out(c, ["200x"], "Cy")
+    assert r["checked_out"] == [] and "none of the 2 Aputure Amaran 200x units are available" in r["summary"]
 
 
 def test_no_double_checkout():
@@ -79,7 +87,7 @@ def test_word_match_finds_both_identical_lights():
 def test_summaries_are_user_facing():
     c = make()
     assert tools.check_in(c, ["c70"], "Ana")["summary"].startswith("GD-0003 Canon C70 is not checked out")
-    assert "Which one?" in tools.check_out(c, ["200x"], "Ana")["summary"]
+    assert "Which one?" in tools.check_out(c, ["sony fe"], "Ana")["summary"]
     assert tools.check_out(c, ["fx3"], "Ana")["summary"] == "Checked out to Ana: GD-0002 Sony FX3."
 
 

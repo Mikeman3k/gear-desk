@@ -71,3 +71,33 @@ def test_people_map_translates_slack_names():
     assert inv._person_ref("benny") == 8
     r = tools.check_out(inv, ["fx6"], "Benny")
     assert r["checked_out"] and inv.client.posts[0][1]["personRefId"] == 8
+
+
+class ManySSDs(FakeClient):
+    def __init__(self):
+        super().__init__()
+        self.assets = [
+            {"refId": 21, "assetTagId": "0000003", "description": "Crucial X10 8TB SSD", "status": "Checkout",
+             "event": {"personName": "Ana Ruiz"}},
+            {"refId": 22, "assetTagId": "0000002", "description": "Crucial X10 8TB SSD", "status": "Available"},
+            {"refId": 23, "assetTagId": "0000004", "description": "Crucial X10 8TB SSD", "status": "Available"},
+            {"refId": 24, "assetTagId": "0000005", "description": "Samsung T7 2TB SSD", "status": "Available"},
+        ]
+
+
+def test_identical_units_pick_lowest_free_one():
+    inv = AssetTigerInventory(connect(":memory:"), ManySSDs())
+    r = tools.check_out(inv, ["crucial ssd"], "Ben Ortiz")
+    assert r["checked_out"] == ["0000002 Crucial X10 8TB SSD"]
+
+
+def test_different_models_still_ask():
+    inv = AssetTigerInventory(connect(":memory:"), ManySSDs())
+    r = tools.check_out(inv, ["ssd"], "Ben Ortiz")
+    assert r["checked_out"] == [] and r["problems"][0]["error"] == "ambiguous"
+
+
+def test_check_in_identical_unit_uses_the_one_they_hold():
+    inv = AssetTigerInventory(connect(":memory:"), ManySSDs())
+    r = tools.check_in(inv, ["crucial ssd"], "Ana Ruiz")
+    assert r["checked_in"] == ["0000003 Crucial X10 8TB SSD"]
