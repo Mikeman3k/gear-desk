@@ -15,6 +15,7 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 from .agent import Agent
 from .db import connect
+from .inventory import from_env
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -42,7 +43,10 @@ def main() -> None:
     use_certifi_bundle()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     conn = connect(os.environ.get("GEARDESK_DB", "gear_desk.db"))
-    agent = Agent(conn, shoots_dir=os.environ.get("GEARDESK_SHOOTS_DIR", "shoots"))
+    inventory = from_env(conn)
+    logging.info("inventory backend: %s%s", type(inventory).__name__,
+                 f" ({os.environ.get('ASSETTIGER_MODE', 'sandbox')} mode)" if "AssetTiger" in type(inventory).__name__ else "")
+    agent = Agent(conn, shoots_dir=os.environ.get("GEARDESK_SHOOTS_DIR", "shoots"), inventory=inventory)
     app = App(token=os.environ["SLACK_BOT_TOKEN"])
     names: dict[str, str] = {}
 

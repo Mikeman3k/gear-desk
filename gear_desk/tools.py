@@ -12,6 +12,7 @@ from datetime import date
 from pathlib import Path
 
 from .db import now
+from .inventory import Inventory, SQLiteInventory
 
 SHOOT_SUBFOLDERS = ["01_Footage", "02_Audio", "03_Stills", "04_Docs"]
 
@@ -58,12 +59,17 @@ def clean_shoot_id(conn, shoot_id) -> int | None:
     return sid if conn.execute("SELECT 1 FROM shoots WHERE id=?", (sid,)).fetchone() else None
 
 
-def find_assets(conn: sqlite3.Connection, query: str, limit: int = 8) -> list[dict]:
+def inv_of(x) -> Inventory:
+    """Tools accept an Inventory, or a plain SQLite connection (wrapped as the default local inventory)."""
+    return x if isinstance(x, Inventory) else SQLiteInventory(x)
+
+
+def find_assets(inv, query: str, limit: int = 8) -> list[dict]:
     """Match by exact tag first, then by name / alias / category containing the query."""
     q = _norm(query)
     if not q:
         return []
-    rows = conn.execute("SELECT * FROM assets").fetchall()
+    rows = inv_of(inv).rows()
     exact = [r for r in rows if _norm(r["tag"]) == q]
     if exact:
         return [dict(r) for r in exact]
@@ -109,8 +115,8 @@ def _summarize(lead: str, done: list[str], problems: list[dict]) -> str:
     return " ".join(parts)
 
 
-def search_assets(conn, query: str) -> dict:
-    hits = find_assets(conn, query)
+def search_assets(inv, query: str) -> dict:
+    hits = find_assets(inv, query)
     if not hits:
         summary = f"No gear matches {query!r}."
     elif len(hits) == 1:
@@ -122,8 +128,8 @@ def search_assets(conn, query: str) -> dict:
         {"tag": h["tag"], "name": h["name"], "status": h["status"], "holder": h["holder"]} for h in hits]}
 
 
-def _resolve_one(conn, item: str) -> tuple[dict | None, dict | None]:
-    hits = find_assets(conn, item)
+def _resolve_one(inv, item: str) -> tuple[dict | None, dict | None]:
+    hits = find_assets(inv, item)
     if len(hits) == 1:
         return hits[0], None
     if not hits:
@@ -131,12 +137,13 @@ def _resolve_one(conn, item: str) -> tuple[dict | None, dict | None]:
     return None, {"item": item, "error": "ambiguous", "candidates": [f"{h['tag']} {h['name']} ({h['status']})" for h in hits]}
 
 
-def check_out(conn, items: list[str], person: str, shoot_id: int | None = None, note: str = "") -> dict:
+def check_out(inv, items: list[str], person: str, shoot_id: int | None = None, note: str = "") -> dict:
+    inv = inv_of(inv)
     done, problems = [], []
-    shoot_id = clean_shoot_id(conn, shoot_id)
+    shoot_id = clean_shoot_id(inv.conn, shoot_id)
     note = "" if str(note).strip().lower() in {"none", "null"} else str(note or "")
     for item in clean_items(items):
-        asset, err = _resolve_one(conn, item)
+        asset, err = _resolve_one(inv, item)
         if err:
             problems.append(err)
             continue
@@ -144,48 +151,50 @@ def check_out(conn, items: list[str], person: str, shoot_id: int | None = None, 
             problems.append({"item": item, "error": f"{asset['tag']} {asset['name']} is {asset['status']}"
                              + (f" with {asset['holder']}" if asset["holder"] else "")})
             continue
-        conn.execute("UPDATE assets SET status='out', holder=?, shoot_id=? WHERE tag=?", (person, shoot_id, asset["tag"]))
-        conn.execute("INSERT INTO transactions (tag, action, person, shoot_id, note, ts) VALUES (?, 'out', ?, ?, ?, ?)",
-                     (asset["tag"], person, shoot_id, note, now()))
+        failure = inv.mark_out(asset, person, shoot_id, note)
+        if failure:
+            problems.append({"item": item, "error": failure})
+            continue
         done.append(f"{asset['tag']} {asset['name']}")
-    conn.commit()
     return {"summary": _summarize("Checked out to " + person, done, problems), "checked_out": done, "to": person,
             "problems": problems}
 
 
-def check_in(conn, items: list[str], person: str, note: str = "") -> dict:
+def check_in(inv, items: list[str], person: str, note: str = "") -> dict:
+    inv = inv_of(inv)
     done, problems = [], []
     note = "" if str(note).strip().lower() in {"none", "null"} else str(note or "")
     for item in clean_items(items):
-        asset, err = _resolve_one(conn, item)
+        asset, err = _resolve_one(inv, item)
         if err:
             problems.append(err)
             continue
         if asset["status"] != "out":
             problems.append({"item": item, "error": f"{asset['tag']} {asset['name']} is not checked out; it is already on the shelf, so nothing was checked in"})
             continue
-        conn.execute("UPDATE assets SET status='in', holder=NULL, shoot_id=NULL WHERE tag=?", (asset["tag"],))
-        conn.execute("INSERT INTO transactions (tag, action, person, shoot_id, note, ts) VALUES (?, 'in', ?, ?, ?, ?)",
-                     (asset["tag"], person, asset["shoot_id"], note, now()))
+        failure = inv.mark_in(asset, person, note)
+        if failure:
+            problems.append({"item": item, "error": failure})
+            continue
         done.append(f"{asset['tag']} {asset['name']}")
-    conn.commit()
     return {"summary": _summarize("Checked in from " + person, done, problems), "checked_in": done, "by": person,
             "problems": problems}
 
 
-def who_has(conn, query: str = "") -> dict:
+def who_has(inv, query: str = "") -> dict:
+    inv = inv_of(inv)
     if query:
-        hits = [h for h in find_assets(conn, query, limit=50)]
+        hits = [h for h in find_assets(inv, query, limit=50)]
         out = [h for h in hits if h["status"] == "out"]
         if not hits:
             return {"query": query, "error": "no matching asset"}
     else:
-        out = [dict(r) for r in conn.execute("SELECT * FROM assets WHERE status='out' ORDER BY holder")]
+        out = sorted((a for a in inv.rows() if a["status"] == "out"), key=lambda a: a["holder"] or "")
     return {"query": query, "out": [{"tag": a["tag"], "name": a["name"], "holder": a["holder"]} for a in out],
             "all_in": not out}
 
 
-def log_shoot(conn, title: str, shoot_date: str, location: str = "", crew: str = "", notes: str = "",
+def log_shoot(inv, title: str, shoot_date: str, location: str = "", crew: str = "", notes: str = "",
               created_by: str = "", shoots_dir: str | Path = "shoots") -> dict:
     try:
         d = date.fromisoformat(shoot_date)
@@ -195,6 +204,7 @@ def log_shoot(conn, title: str, shoot_date: str, location: str = "", crew: str =
     folder = Path(shoots_dir) / f"{d.isoformat()}_{slug}"
     for sub in SHOOT_SUBFOLDERS:
         (folder / sub).mkdir(parents=True, exist_ok=True)
+    conn = inv_of(inv).conn
     cur = conn.execute(
         "INSERT INTO shoots (title, shoot_date, location, crew, notes, folder, created_by, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (title, d.isoformat(), location, crew, notes, str(folder), created_by, now()))

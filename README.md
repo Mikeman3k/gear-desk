@@ -51,6 +51,16 @@ ollama pull llama3.1:8b
 4. `cp .env.example .env` and put both tokens in `.env` (it is git-ignored).
 5. `.venv/bin/python -m gear_desk.slack_app`, then invite the bot to a channel (`/invite @geardesk`) and @mention it, or DM it.
 
+### Use AssetTiger as the inventory (optional)
+
+Gear Desk can read assets from and write check-out / check-in events to [AssetTiger](https://www.assettiger.com) through its REST API (paid plans). People are matched to AssetTiger Persons by name.
+
+1. In AssetTiger, **Settings > API Configuration**: generate an API Token and Auth Token (sandbox tokens are generated separately).
+2. In `.env`: `GEARDESK_BACKEND=assettiger`, the two tokens, and `ASSETTIGER_MODE=sandbox`.
+3. Run the bot. Sandbox requests are validated like production but writes are not saved. Switch to `ASSETTIGER_MODE=live` only when you mean to change real records.
+
+Shoot logs stay in the local SQLite file either way.
+
 ## Layout
 
 | Path | What it is |
@@ -59,12 +69,13 @@ ollama pull llama3.1:8b
 | `gear_desk/agent.py` | Tool-calling loop over Ollama's chat API, standard library only; code-written confirmations for writes |
 | `gear_desk/slack_app.py` | Slack Bolt app in Socket Mode; replies in threads |
 | `gear_desk/db.py` | SQLite schema: assets, transactions, shoots |
+| `gear_desk/inventory.py` | Inventory backends: local SQLite (default) and AssetTiger REST API |
 | `evals/` | Scripted requests with expected end states, and the runner |
 | `tests/` | Unit tests for the database rules |
 
 ## Eval results
 
-11 scripted requests, `llama3.1:8b` via Ollama on an M1 MacBook Pro (16GB), run 2026-12-01: **11/11 passed**, about 11 seconds per request on average (5 to 22 s). Unit tests: 10/10.
+11 scripted requests, `llama3.1:8b` via Ollama on an M1 MacBook Pro (16GB), run 2026-12-01: **11/11 passed**, about 11 seconds per request on average (5 to 22 s). Unit tests: 16/16 (including the AssetTiger backend against a fake API).
 
 Each case starts from a fresh copy of `data/sample_inventory.csv` and is scored on the end state of the database, whether anything was written when nothing should have been, and words the reply must or must not contain.
 
@@ -88,7 +99,7 @@ Each case starts from a fresh copy of `data/sample_inventory.csv` and is scored 
 
 - Confirmation buttons in Slack before multi-item check-outs
 - Due dates and an overdue nudge
-- Optional adapters for Snipe-IT and other asset systems
+- Optional adapters for Snipe-IT and other asset systems (AssetTiger is done)
 - Camera report and call sheet drafts from the shoot log
 
 ## License

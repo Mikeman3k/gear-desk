@@ -4,6 +4,7 @@ import os
 
 from .agent import Agent
 from .db import connect, load_inventory_csv
+from .inventory import from_env
 
 
 def main() -> None:
@@ -15,7 +16,7 @@ def main() -> None:
     conn = connect(a.db)
     if a.load:
         print(f"loaded {load_inventory_csv(conn, a.load)} assets")
-    agent = Agent(conn)
+    agent = Agent(conn, inventory=from_env(conn))
     print("Gear Desk. Type a request (Ctrl-D to quit).")
     while True:
         try:

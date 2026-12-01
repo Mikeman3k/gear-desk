@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 
 from . import tools
+from .inventory import Inventory, SQLiteInventory
 
 WRITE_TOOLS = {"check_out", "check_in"}
 
@@ -28,8 +29,9 @@ Rules:
 
 class Agent:
     def __init__(self, conn, model: str | None = None, host: str | None = None,
-                 shoots_dir: str | Path = "shoots", max_steps: int = 6):
+                 shoots_dir: str | Path = "shoots", max_steps: int = 6, inventory: Inventory | None = None):
         self.conn = conn
+        self.inv = inventory or SQLiteInventory(conn)
         self.model = model or os.environ.get("GEARDESK_MODEL", "llama3.1:8b")
         self.host = (host or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")).rstrip("/")
         self.shoots_dir = shoots_dir
@@ -46,16 +48,16 @@ class Agent:
     def _run_tool(self, name: str, args: dict, user: str) -> dict:
         try:
             if name == "search_assets":
-                return tools.search_assets(self.conn, args.get("query", ""))
+                return tools.search_assets(self.inv, args.get("query", ""))
             if name == "check_out":
-                return tools.check_out(self.conn, args.get("items") or [], args.get("person") or user,
+                return tools.check_out(self.inv, args.get("items") or [], args.get("person") or user,
                                        args.get("shoot_id"), args.get("note", ""))
             if name == "check_in":
-                return tools.check_in(self.conn, args.get("items") or [], args.get("person") or user, args.get("note", ""))
+                return tools.check_in(self.inv, args.get("items") or [], args.get("person") or user, args.get("note", ""))
             if name == "who_has":
-                return tools.who_has(self.conn, args.get("query", ""))
+                return tools.who_has(self.inv, args.get("query", ""))
             if name == "log_shoot":
-                return tools.log_shoot(self.conn, args.get("title", ""), args.get("shoot_date", ""), args.get("location", ""),
+                return tools.log_shoot(self.inv, args.get("title", ""), args.get("shoot_date", ""), args.get("location", ""),
                                        args.get("crew", ""), args.get("notes", ""), created_by=user, shoots_dir=self.shoots_dir)
             return {"error": f"unknown tool {name}"}
         except Exception as e:  # surface errors to the model instead of crashing the bot
