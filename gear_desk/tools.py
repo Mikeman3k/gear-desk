@@ -135,7 +135,7 @@ def _resolve_one(inv, item: str) -> tuple[dict | None, dict | None]:
         return hits[0], None
     if not hits:
         return None, {"item": item, "error": "no matching asset"}
-    return None, {"item": item, "error": "ambiguous", "candidates": [f"{h['tag']} {h['name']} ({h['status']})" for h in hits]}
+    return None, {"item": item, "error": "ambiguous", "candidates": [_describe(h) for h in hits]}
 
 
 def _same_model(hits: list[dict]) -> bool:

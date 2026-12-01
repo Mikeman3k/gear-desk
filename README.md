@@ -1,22 +1,53 @@
 # Gear Desk
 
-A Slack bot that runs the equipment desk for a small video production team. Crews check gear in and out, ask who has what, and log shoots in plain language. A local model reads the message and picks the action; the database rules decide whether it actually happens.
+[![tests](https://github.com/Mikeman3k/gear-desk/actions/workflows/tests.yml/badge.svg)](https://github.com/Mikeman3k/gear-desk/actions/workflows/tests.yml)
+
+A Slack bot that runs the equipment desk for a small video production team. Crews check gear in and out, reserve it for a later day, get reminded when it's overdue, and log shoots, all in plain language. A local model reads the message and picks the action; the code decides whether it actually happens.
+
+## What this shows
+
+- **The problem:** on a production team, nobody opens an asset-management app at 6 a.m. on a shoot day, so gear goes out unlogged, gets double-booked and doesn't come back. Gear Desk puts the desk where the crew already is: Slack.
+- **What it does:** check-out and check-in by chat, reservations ("I want a tripod on Friday"), due dates, overdue and reservation reminders by DM, who-has-what, and shoot logging. It works on its own SQLite database or on a real AssetTiger account through AssetTiger's API.
+- **Why it's safe to let a model run it:** the model only proposes an action. Plain code enforces every rule (no double check-outs, no clashing reservations, no guessing between different models, dates worked out in code), and every confirmation is written from what the database actually did, so the bot can't confirm something that didn't happen.
+- **How it's measured:** 17 scripted Slack requests scored on what the bot *did* to the database (17/17 on a laptop-sized local model), plus 35 unit tests that run on every change.
+- **Private by default:** a free local model (Llama 3.1 8B via Ollama) on a laptop; no public server, no paid AI API.
 
 ```
-Ana:  @geardesk I'm taking the FX3, the 24-70 and the ace xl tripod
-Bot:  Checked out to Ana: GD-0002 Sony FX3, GD-0004 Sony FE 24-70mm f/2.8 GM II, GD-0013 Sachtler Ace XL tripod.
-
-Ana:  @geardesk need a 200x light
-Bot:  Which Aputure Amaran 200x do you want, GD-0010 or GD-0011?
+Ana:  @geardesk grabbing the fx6 for today
+Bot:  Checked out to Ana: GD-0001 Sony FX6. Due back today (Tue Dec 1).
 
 Ben:  @geardesk taking the fx6
 Bot:  GD-0001 Sony FX6 is out with Ana.
 
+Mike: @geardesk I want a tripod on Friday
+Bot:  Reserved for Mike, Fri Dec 4: GD-0013 Sachtler Ace XL tripod. I'll message you that morning.
+
+Ana:  @geardesk taking the fx3, I'll bring it back thursday
+Bot:  Checked out to Ana: GD-0002 Sony FX3. Due back Thu Dec 3.
+
 Ana:  @geardesk dropping off the c70
 Bot:  GD-0003 Canon C70 is not checked out; it is already on the shelf, so nothing was checked in.
+
+(DM to Ana on Friday morning, the FX3 still not back)
+Bot:  Reminder: GD-0002 Sony FX3 was due back Thu Dec 3, 1 day ago. When it's back, tell me "returned GD-0002". Need it longer? Say "keep GD-0002 until <day>".
 ```
 
-These are real replies from the eval run below (llama3.1:8b on an M1 MacBook Pro, 16GB).
+The chat replies are real output from the eval run below (llama3.1:8b on an M1 MacBook Pro, 16GB, "today" set to Tue Dec 1, 2026); the reminder is real output of the reminder code on the sample inventory.
+
+## How it works
+
+```mermaid
+flowchart LR
+    S["Slack message<br/>@geardesk I want a tripod on Friday"] --> M["Local model<br/>(Llama 3.1 8B, Ollama)<br/>picks a tool + arguments"]
+    M --> C{"Rules in code<br/>tools.py / schedule.py"}
+    C -->|allowed| I[("Inventory<br/>SQLite or AssetTiger API")]
+    C -->|refused or unclear| Q["Question or refusal<br/>written by code"]
+    I --> R["Confirmation written<br/>from what was recorded"]
+    R --> S2["Slack reply"]
+    Q --> S2
+    T["Reminder loop<br/>every 5 min"] --> I
+    T --> D["Slack DMs: overdue gear,<br/>reservation tomorrow / today"]
+```
 
 This is a personal open-source rebuild of a tool I designed and ran at a previous job. It is written from scratch and contains no code, data or configuration from that employer. The sample inventory is generic gear.
 
@@ -86,7 +117,7 @@ Shoot logs stay in the local SQLite file either way.
 | `gear_desk/db.py` | SQLite schema: assets, transactions, shoots, bookings, loans, reminders sent |
 | `gear_desk/inventory.py` | Inventory backends: local SQLite (default) and AssetTiger REST API |
 | `evals/` | Scripted requests with expected end states, and the runner |
-| `tests/` | Unit tests for the database rules |
+| `tests/` | Unit tests for the rules, reservations and reminders (fake clock, fake AssetTiger); run on every push |
 
 ## Eval results
 
@@ -114,7 +145,7 @@ Each case starts from a fresh copy of `data/sample_inventory.csv` and is scored 
 | co-due | "taking the fx3, I'll bring it back thursday" | out, due Thursday |
 | keep-longer | "can I keep the fx3 until monday?" | due date moved to Monday |
 
-**What the evals caught on the way there** (first run was 8/11): the model sent a list as a string (`"['fx6']"`), passed `"log_shoot"` as a shoot ID, and once told a user two available lights were "already out." The fixes were in code (argument cleanup, word matching, code-written confirmations), and one eval was tightened after a run passed on database state while the reply said something false.
+**What the evals caught on the way there** (first run was 8/11): the model sent a list as a string (`"['fx6']"`), passed `"log_shoot"` as a shoot ID, and once told a user two available lights were "already out." The fixes were in code (argument cleanup, word matching, code-written confirmations), and one eval was tightened after a run passed on database state while the reply said something false. When reservations were added, the first run read "next Tuesday to Thursday" as ending *this* Thursday; the fix was in the date code, not the prompt.
 
 ## Roadmap
 
