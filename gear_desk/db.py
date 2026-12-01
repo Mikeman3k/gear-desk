@@ -25,6 +25,28 @@ CREATE TABLE IF NOT EXISTS transactions (
     note TEXT NOT NULL DEFAULT '',
     ts TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bookings (   -- reservations made through Gear Desk
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tag TEXT NOT NULL,
+    person TEXT NOT NULL,
+    slack_user TEXT,                 -- who to message about it
+    start TEXT NOT NULL,             -- YYYY-MM-DD
+    end TEXT NOT NULL,               -- YYYY-MM-DD, inclusive
+    note TEXT NOT NULL DEFAULT '',
+    ext_id TEXT,                     -- reservation id in the external inventory (AssetTiger), if any
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'cancelled', 'done')),
+    ts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS loans (      -- check-outs made through Gear Desk, for due dates and reminders
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tag TEXT NOT NULL,
+    person TEXT NOT NULL,
+    slack_user TEXT,
+    due TEXT NOT NULL,               -- YYYY-MM-DD: back by the end of this day
+    out_ts TEXT NOT NULL,
+    returned_ts TEXT
+);
+CREATE TABLE IF NOT EXISTS reminders_sent (key TEXT PRIMARY KEY, ts TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS shoots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,

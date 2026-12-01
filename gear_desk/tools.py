@@ -8,11 +8,12 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from .db import now
 from .inventory import Inventory, SQLiteInventory
+from . import bookings as bk
 
 SHOOT_SUBFOLDERS = ["01_Footage", "02_Audio", "03_Stills", "04_Docs"]
 
@@ -142,7 +143,7 @@ def _same_model(hits: list[dict]) -> bool:
     return len(hits) > 1 and len({_norm(h["name"]) for h in hits}) == 1
 
 
-def _pick_unit(inv, item: str, want: str, person: str = "") -> tuple[dict | None, dict | None]:
+def _pick_unit(inv, item: str, want: str, person: str = "", ok=None) -> tuple[dict | None, dict | None]:
     """Resolve an item; if it names several identical units, the code picks one instead of asking.
     want='in' for check-out (lowest-tagged available unit), want='out' for check-in (a unit this person has)."""
     asset, err = _resolve_one(inv, item)
@@ -152,6 +153,11 @@ def _pick_unit(inv, item: str, want: str, person: str = "") -> tuple[dict | None
     if not _same_model(hits):
         return None, err
     units = sorted((h for h in hits if h["status"] == want), key=lambda h: h["tag"])
+    if ok and want == "in":
+        free = [u for u in units if ok(u) is None]
+        if units and not free:
+            return None, {"item": item, "error": ok(units[0])}
+        units = free
     if want == "out" and len(units) > 1:
         mapped = getattr(inv, "people_map", {}).get(person.strip().lower(), person)
         mine = [h for h in units if (h["holder"] or "").strip().lower() in {person.strip().lower(), mapped.strip().lower()}]
@@ -167,13 +173,38 @@ def _pick_unit(inv, item: str, want: str, person: str = "") -> tuple[dict | None
     return None, {"item": item, "error": f"none of the {len(hits)} {label} units are {state}"}
 
 
-def check_out(inv, items: list[str], person: str, shoot_id: int | None = None, note: str = "") -> dict:
+def check_out(inv, items: list[str], person: str, shoot_id: int | None = None, note: str = "",
+              due=None, slack_user: str | None = None, today: date | None = None) -> dict:
     inv = inv_of(inv)
+    today = today or date.today()
     done, problems = [], []
     shoot_id = clean_shoot_id(inv.conn, shoot_id)
     note = "" if str(note).strip().lower() in {"none", "null"} else str(note or "")
+    due_d = bk.parse_day(due, today) if due else None
+    if due and not due_d:
+        return {"summary": f"I couldn't read the return date {due!r}. Nothing was changed.", "checked_out": [], "problems": []}
+    if due_d and due_d < today:
+        return {"summary": f"The return date {bk.fmt_day(due_d)} is in the past. Nothing was changed.", "checked_out": [], "problems": []}
+    due_d = due_d or bk.default_due(today)
+    pmap = getattr(inv, "people_map", {})
+
+    def conflict(u):
+        """None if this unit is free from today until it's due back; else why not."""
+        r = bk.overlaps(inv.reservations(u), today, due_d, person)
+        if r and not bk.same_person(r.get("person"), person, pmap):
+            return (f"{u['tag']} {u['name']} is reserved for {r['person']} from {bk.fmt_day(date.fromisoformat(r['start']), today)}"
+                    + (f"; you can take it if it's back by {bk.fmt_day(date.fromisoformat(r['start']) - timedelta(days=1), today)}"
+                       if date.fromisoformat(r["start"]) > today else ""))
+        return None
+
     for item in clean_items(items):
-        asset, err = _pick_unit(inv, item, "in")
+        hits = find_assets(inv, item, limit=1000)
+        mine = bk.own_booking(inv.conn, person, {h["tag"] for h in hits}, today, pmap)
+        if mine:  # they reserved one of these for today: hand them that exact unit
+            asset = next(h for h in hits if h["tag"] == mine["tag"])
+            err = None
+        else:
+            asset, err = _pick_unit(inv, item, "in", ok=conflict)
         if err:
             problems.append(err)
             continue
@@ -181,13 +212,26 @@ def check_out(inv, items: list[str], person: str, shoot_id: int | None = None, n
             problems.append({"item": item, "error": f"{asset['tag']} {asset['name']} is {asset['status']}"
                              + (f" with {asset['holder']}" if asset["holder"] else "")})
             continue
-        failure = inv.mark_out(asset, person, shoot_id, note)
+        if not mine:
+            why = conflict(asset)
+            if why:
+                problems.append({"item": item, "error": why})
+                continue
+        failure = inv.mark_out(asset, person, shoot_id, note, due=due_d.isoformat(), override=bool(mine))
         if failure:
             problems.append({"item": item, "error": failure})
             continue
+        if mine:
+            inv.cancel_reservation(asset, mine["ext_id"])  # the reservation became this check-out
+            inv.conn.execute("UPDATE bookings SET status='done' WHERE id=?", (mine["id"],))
+        bk.record_loan(inv.conn, asset["tag"], person, slack_user, due_d)
         done.append(f"{asset['tag']} {asset['name']}")
-    return {"summary": _summarize("Checked out to " + person, done, problems), "checked_out": done, "to": person,
-            "problems": problems}
+    out = {"summary": _summarize("Checked out to " + person, done, problems), "checked_out": done, "to": person,
+           "problems": problems}
+    if done:
+        out["summary"] += f" Due back {bk.fmt_day(due_d, today)}."
+        out["due"] = due_d.isoformat()
+    return out
 
 
 def check_in(inv, items: list[str], person: str, note: str = "") -> dict:
@@ -206,6 +250,7 @@ def check_in(inv, items: list[str], person: str, note: str = "") -> dict:
         if failure:
             problems.append({"item": item, "error": failure})
             continue
+        bk.close_loan(inv.conn, asset["tag"])
         done.append(f"{asset['tag']} {asset['name']}")
     return {"summary": _summarize("Checked in from " + person, done, problems), "checked_in": done, "by": person,
             "problems": problems}
@@ -257,6 +302,7 @@ TOOL_SPECS = [
             "items": {"type": "array", "items": {"type": "string"}, "description": "Each item as the user named it, or its tag"},
             "person": {"type": "string", "description": "Who is taking the gear. Default to the Slack user sending the message."},
             "shoot_id": {"type": "integer", "description": "Optional shoot ID from log_shoot"},
+            "due": {"type": "string", "description": "When it comes back, in the person's words ('friday', 'tomorrow'). Omit if they didn't say."},
             "note": {"type": "string"}}, "required": ["items", "person"]}}},
     {"type": "function", "function": {
         "name": "check_in", "description": "Check gear back IN (returned).",
@@ -264,6 +310,26 @@ TOOL_SPECS = [
             "items": {"type": "array", "items": {"type": "string"}},
             "person": {"type": "string", "description": "Who is returning it. Default to the Slack user."},
             "note": {"type": "string", "description": "Condition notes, e.g. 'battery door loose'"}}, "required": ["items", "person"]}}},
+    {"type": "function", "function": {
+        "name": "reserve", "description": "Reserve gear for a FUTURE day ('I need a tripod on Friday'). Picks a unit that is free then.",
+        "parameters": {"type": "object", "properties": {
+            "items": {"type": "array", "items": {"type": "string"}, "description": "Each item as the user named it"},
+            "person": {"type": "string", "description": "Who it is for. Default to the Slack user."},
+            "start": {"type": "string", "description": "The day, in the person's words: 'friday', 'next tuesday', 'dec 4'"},
+            "end": {"type": "string", "description": "Last day, only for multi-day bookings ('friday to monday')"},
+            "note": {"type": "string"}}, "required": ["items", "person", "start"]}}},
+    {"type": "function", "function": {
+        "name": "cancel_reservation", "description": "Cancel the person's reservation(s). items empty or ['all'] cancels all of theirs.",
+        "parameters": {"type": "object", "properties": {
+            "items": {"type": "array", "items": {"type": "string"}}, "person": {"type": "string"}}, "required": ["person"]}}},
+    {"type": "function", "function": {
+        "name": "list_reservations", "description": "List upcoming reservations, for one person or (person empty) everyone.",
+        "parameters": {"type": "object", "properties": {"person": {"type": "string"}}}}},
+    {"type": "function", "function": {
+        "name": "keep_longer", "description": "Push back the return date on gear the person already has out ('keep the FX6 until Monday').",
+        "parameters": {"type": "object", "properties": {
+            "items": {"type": "array", "items": {"type": "string"}}, "person": {"type": "string"},
+            "until": {"type": "string", "description": "New return day, in the person's words"}}, "required": ["items", "person", "until"]}}},
     {"type": "function", "function": {
         "name": "who_has", "description": "Show who has gear out. Give a query for one item, or leave empty for everything that is out.",
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}},

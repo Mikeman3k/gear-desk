@@ -35,6 +35,17 @@ class Inventory:
     def mark_in(self, asset: dict, person: str, note: str) -> str | None:
         raise NotImplementedError
 
+    def reservations(self, asset: dict) -> list[dict]:
+        """Reservations on one asset: dicts with id, start, end (YYYY-MM-DD), person."""
+        raise NotImplementedError
+
+    def reserve(self, asset: dict, person: str, start, end, note: str) -> tuple[str | None, str | None]:
+        """Reserve one asset. Return (error, external reservation id)."""
+        raise NotImplementedError
+
+    def cancel_reservation(self, asset: dict, ext_id) -> str | None:
+        raise NotImplementedError
+
 
 class SQLiteInventory(Inventory):
     def __init__(self, conn: sqlite3.Connection):
@@ -43,7 +54,7 @@ class SQLiteInventory(Inventory):
     def rows(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute("SELECT * FROM assets")]
 
-    def mark_out(self, asset, person, shoot_id, note):
+    def mark_out(self, asset, person, shoot_id, note, due=None, override=False):
         self.conn.execute("UPDATE assets SET status='out', holder=?, shoot_id=? WHERE tag=?", (person, shoot_id, asset["tag"]))
         self.conn.execute("INSERT INTO transactions (tag, action, person, shoot_id, note, ts) VALUES (?, 'out', ?, ?, ?, ?)",
                           (asset["tag"], person, shoot_id, note, now()))
@@ -55,6 +66,17 @@ class SQLiteInventory(Inventory):
         self.conn.execute("INSERT INTO transactions (tag, action, person, shoot_id, note, ts) VALUES (?, 'in', ?, ?, ?, ?)",
                           (asset["tag"], person, asset.get("shoot_id"), note, now()))
         self.conn.commit()
+        return None
+
+    # With no external system, Gear Desk's own bookings table is the reservation calendar.
+    def reservations(self, asset):
+        return [{"id": str(b["id"]), "start": b["start"], "end": b["end"], "person": b["person"]}
+                for b in self.conn.execute("SELECT * FROM bookings WHERE tag=? AND status='active'", (asset["tag"],))]
+
+    def reserve(self, asset, person, start, end, note):
+        return None, None
+
+    def cancel_reservation(self, asset, ext_id):
         return None
 
 
@@ -119,6 +141,9 @@ class AssetTigerClient:
     def post(self, path: str, body: dict) -> dict:
         return self._request("POST", f"{self.prefix}{path}", body)
 
+    def delete(self, path: str) -> dict:
+        return self._request("DELETE", f"{self.prefix}{path}")
+
 
 _STATUS = {"Available": "in", "Checkout": "out", "Repair": "repair", "Broken": "repair"}
 
@@ -153,6 +178,7 @@ class AssetTigerInventory(Inventory):
                     "aliases": ",".join(x for x in [a.get("model") or "", a.get("brand") or ""] if x),
                     "status": _STATUS.get(status, status.lower()),
                     "holder": event.get("personName") if status == "Checkout" else None,
+                    "due": ((event.get("date2") or "")[:10] or None) if status == "Checkout" else None,
                     "shoot_id": None,
                     "ref_id": a.get("refId"),
                 })
@@ -186,15 +212,21 @@ class AssetTigerInventory(Inventory):
         hits = [ref for name, ref in self._people.items() if toks and all(t in name.split() for t in toks)]
         return hits[0] if len(hits) == 1 else None
 
-    def mark_out(self, asset, person, shoot_id, note):
+    def mark_out(self, asset, person, shoot_id, note, due=None, override=False):
         ref = self._person_ref(person)
         if ref is None:
             return f"{person} is not a person in AssetTiger; add them under Persons/Employees, or name someone who is"
         body = {"checkoutTo": "Person", "personRefId": ref, "date1": date.today().isoformat(),
                 "notes": (note or "via Gear Desk")[:1000], "sendEmail": False}
+        if due:
+            body["date2"] = str(due)
+        if override:
+            body["overrideReservation"] = True
         try:
             r = self.client.post(f"/assets/{asset['ref_id']}/events/checkout/add", body)
         except AssetTigerError as e:
+            if "HTTP 409" in str(e):
+                return f"{asset['tag']} {asset['name']} is reserved by someone else for those dates"
             return f"AssetTiger refused the check-out of {asset['tag']}: {e}"
         if r.get("success") is False:
             return f"AssetTiger refused the check-out of {asset['tag']}: {r.get('message')}"
@@ -211,6 +243,37 @@ class AssetTigerInventory(Inventory):
         if r.get("success") is False:
             return f"AssetTiger refused the check-in of {asset['tag']}: {r.get('message')}"
         self._cache = None
+        return None
+
+
+    def reservations(self, asset):
+        r = self.client.get(f"/assets/{asset['ref_id']}/reservations")
+        return [{"id": str(x.get("refId")), "start": (x.get("startTime") or "")[:10], "end": (x.get("endTime") or "")[:10],
+                 "person": x.get("reserveTo")} for x in (r.get("data") or [])]
+
+    def reserve(self, asset, person, start, end, note):
+        ref = self._person_ref(person)
+        if ref is None:
+            return f"{person} is not a person in AssetTiger; add them under Persons/Employees, or name someone who is", None
+        body = {"reserveTo": "Person", "personRefId": ref, "date1": str(start), "date2": str(end),
+                "notes": (note or "via Gear Desk")[:1000], "sendEmail": False}
+        try:
+            r = self.client.post(f"/assets/{asset['ref_id']}/reservations/add", body)
+        except AssetTigerError as e:
+            if "HTTP 409" in str(e):
+                return "already reserved for those dates", None
+            return f"AssetTiger refused the reservation of {asset['tag']}: {e}", None
+        if r.get("success") is False:
+            return f"AssetTiger refused the reservation of {asset['tag']}: {r.get('message')}", None
+        return None, str((r.get("data") or {}).get("refId") or "") or None
+
+    def cancel_reservation(self, asset, ext_id):
+        if not ext_id:
+            return None
+        try:
+            self.client.delete(f"/assets/{asset['ref_id']}/reservations/{ext_id}/delete")
+        except AssetTigerError as e:
+            return f"AssetTiger refused to cancel the reservation on {asset['tag']}: {e}"
         return None
 
 

@@ -88,7 +88,7 @@ def test_summaries_are_user_facing():
     c = make()
     assert tools.check_in(c, ["c70"], "Ana")["summary"].startswith("GD-0003 Canon C70 is not checked out")
     assert "Which one?" in tools.check_out(c, ["sony fe"], "Ana")["summary"]
-    assert tools.check_out(c, ["fx3"], "Ana")["summary"] == "Checked out to Ana: GD-0002 Sony FX3."
+    assert tools.check_out(c, ["fx3"], "Ana")["summary"].startswith("Checked out to Ana: GD-0002 Sony FX3. Due back")
 
 
 def test_connection_usable_from_worker_thread(tmp_path):

@@ -8,6 +8,9 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
+import time
+from datetime import datetime
 from pathlib import Path
 
 from slack_bolt import App
@@ -16,6 +19,7 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 from .agent import Agent
 from .db import connect
 from .inventory import from_env
+from .schedule import run_reminders
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -61,7 +65,7 @@ def main() -> None:
         if not text:
             return
         user = display_name(client, event["user"])
-        reply, trace = agent.handle(text, user)
+        reply, trace = agent.handle(text, user, user_id=event["user"])
         logging.info("user=%s text=%r tools=%s", user, text, [t["tool"] for t in trace])
         for t in trace:
             if isinstance(t["result"], dict) and t["result"].get("error"):
@@ -78,6 +82,22 @@ def main() -> None:
         if event.get("channel_type") == "im" and not event.get("bot_id") and not event.get("subtype"):
             respond(event, client, say)
 
+    def reminder_loop():
+        """Every few minutes: send any due reminders as DMs (overdue gear, reservations)."""
+        every = int(os.environ.get("GEARDESK_REMINDER_SECONDS", "300"))
+        while True:
+            try:
+                with agent._lock:
+                    msgs = run_reminders(inventory, datetime.now())
+                for user_id, text in msgs:
+                    app.client.chat_postMessage(channel=user_id, text=text)
+                    logging.info("reminder to %s: %s", user_id, text)
+            except Exception:
+                logging.exception("reminder pass failed")
+            time.sleep(every)
+
+    if os.environ.get("GEARDESK_REMINDERS", "on").lower() != "off":
+        threading.Thread(target=reminder_loop, daemon=True, name="reminders").start()
     SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"]).start()
 
 

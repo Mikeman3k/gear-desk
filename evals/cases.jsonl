@@ -10,3 +10,8 @@
 {"id": "who-has-all", "user": "Mike", "setup": [["out", "GD-0001", "Ana"], ["out", "GD-0016", "Ben"]], "text": "what's out right now?", "expect_reply_mentions": ["Ana", "Ben"], "expect_no_writes": true}
 {"id": "double-checkout", "user": "Ben", "setup": [["out", "GD-0001", "Ana"]], "text": "taking the fx6", "expect_state": {"GD-0001": ["out", "Ana"]}, "expect_reply_mentions": ["Ana"]}
 {"id": "shoot-log", "user": "Ana", "text": "log a shoot: Chef profile at Arthur Ave, tomorrow, Bronx, crew Ana and Ben", "expect_shoot": {"shoot_date": "2026-12-02", "location_contains": "Bronx"}}
+{"id": "res-friday", "user": "Mike", "text": "I want a tripod on Friday", "expect_bookings": [["GD-0013", "Mike", "2026-12-04"]], "expect_state": {"GD-0013": ["in", null]}, "expect_no_writes": true, "expect_reply_mentions": ["GD-0013", "Dec 4"]}
+{"id": "res-multi-day", "user": "Ana", "text": "can you hold the FX6 for me from next tuesday to thursday", "expect_bookings": [["GD-0001", "Ana", "2026-12-08"]], "expect_no_writes": true, "expect_reply_mentions": ["GD-0001"]}
+{"id": "res-cancel", "user": "Mike", "setup": [["reserve", "fx6", "Mike", "friday"]], "text": "cancel my fx6 reservation", "expect_bookings": [], "expect_reply_mentions": ["Cancelled"]}
+{"id": "co-due", "user": "Ana", "text": "taking the fx3, I'll bring it back thursday", "expect_state": {"GD-0002": ["out", "Ana"]}, "expect_due": {"GD-0002": "2026-12-03"}, "expect_reply_mentions": ["GD-0002", "Dec 3"]}
+{"id": "keep-longer", "user": "Ana", "setup": [["out", "GD-0002", "Ana"]], "text": "can I keep the fx3 until monday?", "expect_state": {"GD-0002": ["out", "Ana"]}, "expect_due": {"GD-0002": "2026-12-07"}, "expect_reply_mentions": ["Dec 7"]}

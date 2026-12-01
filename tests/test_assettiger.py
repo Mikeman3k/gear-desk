@@ -14,15 +14,30 @@ class FakeClient:
              "status": "Checkout", "event": {"eventType": "Checkout", "personName": "Ana Ruiz"}},
         ]
         self.persons = [{"refId": 7, "name": "Ana Ruiz"}, {"refId": 8, "name": "Ben Ortiz"}]
+        self.res = {}  # asset refId -> list of AssetTiger reservation dicts
+        self.deleted = []
 
     def get(self, path, **params):
+        if path.endswith("/reservations"):
+            return {"success": True, "data": self.res.get(int(path.split("/")[2]), [])}
         data = {"/assets": self.assets, "/persons": self.persons}[path]
         off, lim = params.get("offset", 0), params.get("limit", 100)
         return {"success": True, "data": data[off:off + lim], "totalRecords": len(data)}
 
     def post(self, path, body):
         self.posts.append((path, body))
+        if path.endswith("/reservations/add"):
+            ref = int(path.split("/")[2])
+            name = next(p["name"] for p in self.persons if p["refId"] == body["personRefId"])
+            rid = 500 + len(self.posts)
+            self.res.setdefault(ref, []).append({"refId": rid, "startTime": body["date1"] + "T00:00:00",
+                                                 "endTime": body["date2"] + "T23:59:00", "reserveTo": name})
+            return {"success": True, "data": {"refId": rid}}
         return {"success": True, "statusCode": 201}
+
+    def delete(self, path):
+        self.deleted.append(path)
+        return {"success": True}
 
 
 def make():

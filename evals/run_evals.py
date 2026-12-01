@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from gear_desk import tools  # noqa: E402
+from gear_desk import schedule, tools  # noqa: E402
 from gear_desk.agent import Agent  # noqa: E402
 from gear_desk.db import connect, load_inventory_csv  # noqa: E402
 
@@ -29,8 +29,13 @@ TODAY = date(2026, 12, 1)
 def run_case(case: dict, model: str | None) -> dict:
     conn = connect(":memory:")
     load_inventory_csv(conn, ROOT / "data" / "sample_inventory.csv")
-    for action, tag, person in case.get("setup", []):
-        (tools.check_out if action == "out" else tools.check_in)(conn, [tag], person)
+    for action, tag, person, *rest in case.get("setup", []):
+        if action == "reserve":
+            schedule.reserve(conn, [tag], person, rest[0], today=TODAY)
+        elif action == "out":
+            tools.check_out(conn, [tag], person, today=TODAY)
+        else:
+            tools.check_in(conn, [tag], person)
     tx_before = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
     with tempfile.TemporaryDirectory() as tmp:
         agent = Agent(conn, model=model, shoots_dir=tmp)
@@ -51,6 +56,15 @@ def run_case(case: dict, model: str | None) -> dict:
         for phrase in case.get("expect_reply_excludes", []):
             if phrase.lower() in reply.lower():
                 fails.append(f"reply wrongly says {phrase!r}")
+        if "expect_bookings" in case:  # [[tag, person, start], ...] = exactly the active reservations
+            got = sorted([b["tag"], b["person"], b["start"]] for b in
+                         conn.execute("SELECT * FROM bookings WHERE status='active'"))
+            if got != sorted(case["expect_bookings"]):
+                fails.append(f"bookings {got} != {sorted(case['expect_bookings'])}")
+        for tag, due in case.get("expect_due", {}).items():
+            l = conn.execute("SELECT due FROM loans WHERE tag=? AND returned_ts IS NULL", (tag,)).fetchone()
+            if not l or l["due"] != due:
+                fails.append(f"{tag} due {l['due'] if l else None} != {due}")
         if "expect_shoot" in case:
             s = conn.execute("SELECT * FROM shoots").fetchone()
             exp = case["expect_shoot"]
