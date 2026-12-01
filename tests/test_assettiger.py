@@ -64,3 +64,10 @@ def test_check_in_and_rules_still_apply():
 def test_loose_person_match():
     inv = make()
     assert inv._person_ref("ana ruiz") == 7 and inv._person_ref("Ana") == 7 and inv._person_ref("Ruiz Ben") is None
+
+
+def test_people_map_translates_slack_names():
+    inv = AssetTigerInventory(connect(":memory:"), FakeClient(), people_map={"Benny": "Ben Ortiz"})
+    assert inv._person_ref("benny") == 8
+    r = tools.check_out(inv, ["fx6"], "Benny")
+    assert r["checked_out"] and inv.client.posts[0][1]["personRefId"] == 8

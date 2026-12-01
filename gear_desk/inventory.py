@@ -126,8 +126,12 @@ _STATUS = {"Available": "in", "Checkout": "out", "Repair": "repair", "Broken": "
 class AssetTigerInventory(Inventory):
     """Assets and check-out/in events live in AssetTiger; people are matched by their AssetTiger person name."""
 
-    def __init__(self, conn: sqlite3.Connection, client, cache_seconds: int = 30, page_size: int = 100):
+    def __init__(self, conn: sqlite3.Connection, client, cache_seconds: int = 30, page_size: int = 100,
+                 people_map: dict[str, str] | None = None):
         self.conn, self.client = conn, client
+        # Slack name -> AssetTiger person name, e.g. {"Mike": "Michael Trainor"}. Kept in a local,
+        # gitignored file because it lists real people.
+        self.people_map = {k.strip().lower(): v for k, v in (people_map or {}).items()}
         self.cache_seconds, self.page_size = cache_seconds, page_size
         self._cache: tuple[float, list[dict]] | None = None
         self._people: dict[str, int] | None = None
@@ -174,6 +178,7 @@ class AssetTigerInventory(Inventory):
                     break
             self._people = people
         key = person.strip().lower()
+        key = self.people_map.get(key, person).strip().lower()
         if key in self._people:
             return self._people[key]
         # Slack names and AssetTiger names often differ slightly ("Mike Trainor" vs "Mike Trainor (Post)").
@@ -218,5 +223,7 @@ def from_env(conn: sqlite3.Connection) -> Inventory:
     if backend == "assettiger":
         client = AssetTigerClient(os.environ["ASSETTIGER_API_TOKEN"], os.environ["ASSETTIGER_AUTH_TOKEN"],
                                   mode=os.environ.get("ASSETTIGER_MODE", "sandbox").lower())
-        return AssetTigerInventory(conn, client)
+        map_path = os.environ.get("GEARDESK_PEOPLE_MAP", "data/people.local.json")
+        people_map = json.load(open(map_path)) if os.path.exists(map_path) else {}
+        return AssetTigerInventory(conn, client, people_map=people_map)
     raise ValueError(f"unknown GEARDESK_BACKEND {backend!r}")

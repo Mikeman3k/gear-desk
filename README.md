@@ -53,7 +53,7 @@ ollama pull llama3.1:8b
 
 ### Use AssetTiger as the inventory (optional)
 
-Gear Desk can read assets from and write check-out / check-in events to [AssetTiger](https://www.assettiger.com) through its REST API (paid plans). People are matched to AssetTiger Persons by name.
+Gear Desk can read assets from and write check-out / check-in events to [AssetTiger](https://www.assettiger.com) through its REST API (paid plans). People are matched to AssetTiger Persons by name. When a Slack name differs from the AssetTiger one ("Sam" vs "Samantha Lee"), copy `data/people.example.json` to `data/people.local.json` and map them; that file is gitignored because it lists real people.
 
 1. In AssetTiger, **Settings > API Configuration**: generate an API Token and Auth Token (sandbox tokens are generated separately).
 2. In `.env`: `GEARDESK_BACKEND=assettiger`, the two tokens, and `ASSETTIGER_MODE=sandbox`.
