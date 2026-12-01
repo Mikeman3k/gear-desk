@@ -1,0 +1,11 @@
+{"id": "co-alias", "user": "Ana", "text": "grabbing the fx6 for today", "expect_state": {"GD-0001": ["out", "Ana"]}}
+{"id": "co-multi", "user": "Ana", "text": "I'm taking the FX3, the 24-70 and the ace xl tripod", "expect_state": {"GD-0002": ["out", "Ana"], "GD-0004": ["out", "Ana"], "GD-0013": ["out", "Ana"]}}
+{"id": "co-other-person", "user": "Mike", "text": "check out the zoom f6 to Ben", "expect_state": {"GD-0009": ["out", "Ben"]}}
+{"id": "co-ambiguous", "user": "Ana", "text": "need a 200x light", "expect_state": {"GD-0010": ["in", null], "GD-0011": ["in", null]}, "expect_reply_mentions": ["GD-0010", "GD-0011"]}
+{"id": "co-unknown", "user": "Ana", "text": "taking the RED Komodo", "expect_state": {}, "expect_no_writes": true, "expect_reply_excludes": ["checked out to"]}
+{"id": "ci-return", "user": "Ana", "setup": [["out", "GD-0014", "Ana"]], "text": "returning the gimbal, all good", "expect_state": {"GD-0014": ["in", null]}}
+{"id": "ci-not-out", "user": "Ana", "text": "dropping off the c70", "expect_state": {"GD-0003": ["in", null]}, "expect_no_writes": true, "expect_reply_excludes": ["checked out by", "someone else", "is checked in"]}
+{"id": "who-has-one", "user": "Mike", "setup": [["out", "GD-0007", "Ben"]], "text": "who has the shotgun mic?", "expect_reply_mentions": ["Ben"], "expect_no_writes": true}
+{"id": "who-has-all", "user": "Mike", "setup": [["out", "GD-0001", "Ana"], ["out", "GD-0016", "Ben"]], "text": "what's out right now?", "expect_reply_mentions": ["Ana", "Ben"], "expect_no_writes": true}
+{"id": "double-checkout", "user": "Ben", "setup": [["out", "GD-0001", "Ana"]], "text": "taking the fx6", "expect_state": {"GD-0001": ["out", "Ana"]}, "expect_reply_mentions": ["Ana"]}
+{"id": "shoot-log", "user": "Ana", "text": "log a shoot: Chef profile at Arthur Ave, tomorrow, Bronx, crew Ana and Ben", "expect_shoot": {"shoot_date": "2026-12-02", "location_contains": "Bronx"}}

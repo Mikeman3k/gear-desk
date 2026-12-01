@@ -1,0 +1,99 @@
+# Gear Desk
+
+A Slack bot that runs the equipment desk for a small video production team. Crews check gear in and out, ask who has what, and log shoots in plain language. A local model reads the message and picks the action; the database rules decide whether it actually happens.
+
+```
+Ana:  @geardesk I'm taking the FX3, the 24-70 and the ace xl tripod
+Bot:  Checked out to Ana: GD-0002 Sony FX3, GD-0004 Sony FE 24-70mm f/2.8 GM II, GD-0013 Sachtler Ace XL tripod.
+
+Ana:  @geardesk need a 200x light
+Bot:  Which Aputure Amaran 200x do you want, GD-0010 or GD-0011?
+
+Ben:  @geardesk taking the fx6
+Bot:  GD-0001 Sony FX6 is out with Ana.
+
+Ana:  @geardesk dropping off the c70
+Bot:  GD-0003 Canon C70 is not checked out; it is already on the shelf, so nothing was checked in.
+```
+
+These are real replies from the eval run below (llama3.1:8b on an M1 MacBook Pro, 16GB).
+
+This is a personal open-source rebuild of a tool I designed and ran at a previous job. It is written from scratch and contains no code, data or configuration from that employer. The sample inventory is generic gear.
+
+## Why it is built this way
+
+- **Crews already live in Slack.** Nobody opens an asset-management app in the middle of a shoot, so the desk comes to the chat they already use.
+- **The model proposes, the code decides.** Every write goes through `gear_desk/tools.py`. The model cannot check out gear that is already out, check in gear that is already in, or pick between two identical lights on its own; ambiguous requests come back as a question.
+- **Confirmations come from the database, not the model.** After a check-out or check-in, the reply is built from what the database actually recorded. In early runs the model sometimes misread a tool result and confirmed the wrong thing; this removes that failure entirely.
+- **Local and private.** It runs on a laptop with [Ollama](https://ollama.com) (default `llama3.1:8b`), and Slack connects over Socket Mode, so there is no public server and no message text leaves the machine except to Slack.
+- **Measured, not assumed.** `evals/` replays scripted requests and scores what the bot *did* to the database, not how its reply sounded.
+
+## Run it
+
+```bash
+git clone https://github.com/Mikeman3k/gear-desk && cd gear-desk
+uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt pytest
+ollama pull llama3.1:8b
+
+# try it without Slack
+.venv/bin/python -m gear_desk.cli --user Ana --load data/sample_inventory.csv
+
+# tests and evals
+.venv/bin/python -m pytest -q
+.venv/bin/python evals/run_evals.py
+```
+
+### Connect Slack
+
+1. At [api.slack.com/apps](https://api.slack.com/apps), choose **Create an App > From a manifest**, pick your workspace and paste `slack-manifest.json`.
+2. **Basic Information > App-Level Tokens:** generate a token with the `connections:write` scope (starts with `xapp-`).
+3. **Install App:** install to the workspace and copy the Bot User OAuth Token (starts with `xoxb-`).
+4. `cp .env.example .env` and put both tokens in `.env` (it is git-ignored).
+5. `.venv/bin/python -m gear_desk.slack_app`, then invite the bot to a channel (`/invite @geardesk`) and @mention it, or DM it.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `gear_desk/tools.py` | The five actions (search, check out, check in, who has, log shoot) and their rules |
+| `gear_desk/agent.py` | Tool-calling loop over Ollama's chat API, standard library only; code-written confirmations for writes |
+| `gear_desk/slack_app.py` | Slack Bolt app in Socket Mode; replies in threads |
+| `gear_desk/db.py` | SQLite schema: assets, transactions, shoots |
+| `evals/` | Scripted requests with expected end states, and the runner |
+| `tests/` | Unit tests for the database rules |
+
+## Eval results
+
+11 scripted requests, `llama3.1:8b` via Ollama on an M1 MacBook Pro (16GB), run 2026-12-01: **11/11 passed**, about 11 seconds per request on average (5 to 22 s). Unit tests: 10/10.
+
+Each case starts from a fresh copy of `data/sample_inventory.csv` and is scored on the end state of the database, whether anything was written when nothing should have been, and words the reply must or must not contain.
+
+| Case | Request | Checks |
+|---|---|---|
+| co-alias | "grabbing the fx6 for today" | FX6 out to the sender |
+| co-multi | "I'm taking the FX3, the 24-70 and the ace xl tripod" | all three out |
+| co-other-person | "check out the zoom f6 to Ben" | out to Ben, not the sender |
+| co-ambiguous | "need a 200x light" | nothing written; reply names both units |
+| co-unknown | "taking the RED Komodo" | nothing written; no false confirmation |
+| ci-return | "returning the gimbal, all good" | gimbal back in |
+| ci-not-out | "dropping off the c70" | nothing written; reply does not claim a check-in |
+| who-has-one | "who has the shotgun mic?" | names the holder |
+| who-has-all | "what's out right now?" | names everyone holding gear |
+| double-checkout | "taking the fx6" (already out) | stays with Ana; reply says so |
+| shoot-log | "log a shoot ... tomorrow, Bronx" | resolves the date, creates the folder |
+
+**What the evals caught on the way there** (first run was 8/11): the model sent a list as a string (`"['fx6']"`), passed `"log_shoot"` as a shoot ID, and once told a user two available lights were "already out." The fixes were in code (argument cleanup, word matching, code-written confirmations), and one eval was tightened after a run passed on database state while the reply said something false.
+
+## Roadmap
+
+- Confirmation buttons in Slack before multi-item check-outs
+- Due dates and an overdue nudge
+- Optional adapters for Snipe-IT and other asset systems
+- Camera report and call sheet drafts from the shoot log
+
+## License
+
+MIT
+
+
+Built with an AI coding agent at my direction.

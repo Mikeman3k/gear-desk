@@ -1,0 +1,236 @@
+"""The actions the agent can take. Each function returns a plain dict the model can read.
+
+Every write goes through these functions, so the database rules (no double check-outs,
+no check-ins of gear that is already in) hold no matter what the model says.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from datetime import date
+from pathlib import Path
+
+from .db import now
+
+SHOOT_SUBFOLDERS = ["01_Footage", "02_Audio", "03_Stills", "04_Docs"]
+
+
+STOPWORDS = {"the", "a", "an", "my", "our", "one", "some", "please", "kit"}
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def _tokens(s: str) -> list[str]:
+    return [t for t in re.findall(r"[a-z0-9]+", s.lower()) if t not in STOPWORDS]
+
+
+def clean_items(items) -> list[str]:
+    """Models sometimes send a list as a string ("['fx6']" or "fx6, tripod"). Normalize to a list of names."""
+    if isinstance(items, str):
+        txt = items.strip()
+        if txt.startswith("["):
+            try:
+                parsed = json.loads(txt.replace("'", '"'))
+                if isinstance(parsed, list):
+                    items = parsed
+            except ValueError:
+                txt = txt.strip("[]")
+        if isinstance(items, str):
+            items = re.split(r",|\band\b", txt)
+    out = []
+    for i in items or []:
+        i = str(i).strip().strip("'\"")
+        i = re.sub(r"^(the|a|an|my)\s+", "", i, flags=re.I)
+        if i:
+            out.append(i)
+    return out
+
+
+def clean_shoot_id(conn, shoot_id) -> int | None:
+    """Accept only the ID of a shoot that exists; anything else (None, "log_shoot", 0) means no shoot."""
+    try:
+        sid = int(shoot_id)
+    except (TypeError, ValueError):
+        return None
+    return sid if conn.execute("SELECT 1 FROM shoots WHERE id=?", (sid,)).fetchone() else None
+
+
+def find_assets(conn: sqlite3.Connection, query: str, limit: int = 8) -> list[dict]:
+    """Match by exact tag first, then by name / alias / category containing the query."""
+    q = _norm(query)
+    if not q:
+        return []
+    rows = conn.execute("SELECT * FROM assets").fetchall()
+    exact = [r for r in rows if _norm(r["tag"]) == q]
+    if exact:
+        return [dict(r) for r in exact]
+    # A full name or nickname match beats a partial one ("fx6" should not also hit "fx6 batteries").
+    named = [r for r in rows if q in {_norm(f) for f in [r["name"], *r["aliases"].split(",")] if f}]
+    if named:
+        return [dict(r) for r in named][:limit]
+    hits = []
+    for r in rows:
+        fields = [r["name"], r["category"], *r["aliases"].split(",")]
+        if any(q in _norm(f) for f in fields if f):
+            hits.append(dict(r))
+    if not hits:
+        # Every meaningful word must appear somewhere in the asset's fields ("200x light" -> both Amaran 200x units).
+        toks = _tokens(query)
+        if toks:
+            for r in rows:
+                blob = _norm(" ".join([r["tag"], r["name"], r["category"], r["aliases"]]))
+                if all(t in blob for t in toks):
+                    hits.append(dict(r))
+    return hits[:limit]
+
+
+def _describe(a: dict) -> str:
+    if a["status"] == "in":
+        return f"{a['tag']} {a['name']} (available)"
+    if a["status"] == "out":
+        return f"{a['tag']} {a['name']} (checked out to {a['holder']})"
+    return f"{a['tag']} {a['name']} ({a['status']})"
+
+
+def _summarize(lead: str, done: list[str], problems: list[dict]) -> str:
+    parts = [f"{lead}: {', '.join(done)}."] if done else ["Nothing was changed."]
+    if not done and problems:
+        parts = []
+    for p in problems:
+        if p["error"] == "ambiguous":
+            parts.append(f"\"{p['item']}\" matches several items: {'; '.join(p['candidates'])}. Which one? Reply with the tag.")
+        elif p["error"] == "no matching asset":
+            parts.append(f"I can't find \"{p['item']}\" in the inventory.")
+        else:
+            parts.append(p["error"] + ".")
+    return " ".join(parts)
+
+
+def search_assets(conn, query: str) -> dict:
+    hits = find_assets(conn, query)
+    if not hits:
+        summary = f"No gear matches {query!r}."
+    elif len(hits) == 1:
+        summary = f"1 match: {_describe(hits[0])}."
+    else:
+        summary = (f"{len(hits)} matches: " + "; ".join(_describe(h) for h in hits)
+                   + ". If the person wants one, ask which tag they mean.")
+    return {"summary": summary, "matches": [
+        {"tag": h["tag"], "name": h["name"], "status": h["status"], "holder": h["holder"]} for h in hits]}
+
+
+def _resolve_one(conn, item: str) -> tuple[dict | None, dict | None]:
+    hits = find_assets(conn, item)
+    if len(hits) == 1:
+        return hits[0], None
+    if not hits:
+        return None, {"item": item, "error": "no matching asset"}
+    return None, {"item": item, "error": "ambiguous", "candidates": [f"{h['tag']} {h['name']} ({h['status']})" for h in hits]}
+
+
+def check_out(conn, items: list[str], person: str, shoot_id: int | None = None, note: str = "") -> dict:
+    done, problems = [], []
+    shoot_id = clean_shoot_id(conn, shoot_id)
+    note = "" if str(note).strip().lower() in {"none", "null"} else str(note or "")
+    for item in clean_items(items):
+        asset, err = _resolve_one(conn, item)
+        if err:
+            problems.append(err)
+            continue
+        if asset["status"] != "in":
+            problems.append({"item": item, "error": f"{asset['tag']} {asset['name']} is {asset['status']}"
+                             + (f" with {asset['holder']}" if asset["holder"] else "")})
+            continue
+        conn.execute("UPDATE assets SET status='out', holder=?, shoot_id=? WHERE tag=?", (person, shoot_id, asset["tag"]))
+        conn.execute("INSERT INTO transactions (tag, action, person, shoot_id, note, ts) VALUES (?, 'out', ?, ?, ?, ?)",
+                     (asset["tag"], person, shoot_id, note, now()))
+        done.append(f"{asset['tag']} {asset['name']}")
+    conn.commit()
+    return {"summary": _summarize("Checked out to " + person, done, problems), "checked_out": done, "to": person,
+            "problems": problems}
+
+
+def check_in(conn, items: list[str], person: str, note: str = "") -> dict:
+    done, problems = [], []
+    note = "" if str(note).strip().lower() in {"none", "null"} else str(note or "")
+    for item in clean_items(items):
+        asset, err = _resolve_one(conn, item)
+        if err:
+            problems.append(err)
+            continue
+        if asset["status"] != "out":
+            problems.append({"item": item, "error": f"{asset['tag']} {asset['name']} is not checked out; it is already on the shelf, so nothing was checked in"})
+            continue
+        conn.execute("UPDATE assets SET status='in', holder=NULL, shoot_id=NULL WHERE tag=?", (asset["tag"],))
+        conn.execute("INSERT INTO transactions (tag, action, person, shoot_id, note, ts) VALUES (?, 'in', ?, ?, ?, ?)",
+                     (asset["tag"], person, asset["shoot_id"], note, now()))
+        done.append(f"{asset['tag']} {asset['name']}")
+    conn.commit()
+    return {"summary": _summarize("Checked in from " + person, done, problems), "checked_in": done, "by": person,
+            "problems": problems}
+
+
+def who_has(conn, query: str = "") -> dict:
+    if query:
+        hits = [h for h in find_assets(conn, query, limit=50)]
+        out = [h for h in hits if h["status"] == "out"]
+        if not hits:
+            return {"query": query, "error": "no matching asset"}
+    else:
+        out = [dict(r) for r in conn.execute("SELECT * FROM assets WHERE status='out' ORDER BY holder")]
+    return {"query": query, "out": [{"tag": a["tag"], "name": a["name"], "holder": a["holder"]} for a in out],
+            "all_in": not out}
+
+
+def log_shoot(conn, title: str, shoot_date: str, location: str = "", crew: str = "", notes: str = "",
+              created_by: str = "", shoots_dir: str | Path = "shoots") -> dict:
+    try:
+        d = date.fromisoformat(shoot_date)
+    except ValueError:
+        return {"error": f"shoot_date must be YYYY-MM-DD, got {shoot_date!r}"}
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", title).strip("-")[:60] or "Shoot"
+    folder = Path(shoots_dir) / f"{d.isoformat()}_{slug}"
+    for sub in SHOOT_SUBFOLDERS:
+        (folder / sub).mkdir(parents=True, exist_ok=True)
+    cur = conn.execute(
+        "INSERT INTO shoots (title, shoot_date, location, crew, notes, folder, created_by, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (title, d.isoformat(), location, crew, notes, str(folder), created_by, now()))
+    conn.commit()
+    shoot_id = cur.lastrowid
+    (folder / "04_Docs" / "shoot_notes.md").write_text(
+        f"# {title}\n\n- Shoot ID: {shoot_id}\n- Date: {d.isoformat()}\n- Location: {location or 'TBD'}\n"
+        f"- Crew: {crew or 'TBD'}\n- Logged by: {created_by or 'unknown'}\n\n## Notes\n\n{notes or '(none yet)'}\n")
+    return {"shoot_id": shoot_id, "folder": str(folder), "subfolders": SHOOT_SUBFOLDERS}
+
+
+# JSON schemas the model sees (Ollama / OpenAI tool format)
+TOOL_SPECS = [
+    {"type": "function", "function": {
+        "name": "search_assets", "description": "Look up gear by tag, name, nickname or category. Use before acting when unsure which item is meant.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "check_out", "description": "Check gear OUT to a person (they are taking it).",
+        "parameters": {"type": "object", "properties": {
+            "items": {"type": "array", "items": {"type": "string"}, "description": "Each item as the user named it, or its tag"},
+            "person": {"type": "string", "description": "Who is taking the gear. Default to the Slack user sending the message."},
+            "shoot_id": {"type": "integer", "description": "Optional shoot ID from log_shoot"},
+            "note": {"type": "string"}}, "required": ["items", "person"]}}},
+    {"type": "function", "function": {
+        "name": "check_in", "description": "Check gear back IN (returned).",
+        "parameters": {"type": "object", "properties": {
+            "items": {"type": "array", "items": {"type": "string"}},
+            "person": {"type": "string", "description": "Who is returning it. Default to the Slack user."},
+            "note": {"type": "string", "description": "Condition notes, e.g. 'battery door loose'"}}, "required": ["items", "person"]}}},
+    {"type": "function", "function": {
+        "name": "who_has", "description": "Show who has gear out. Give a query for one item, or leave empty for everything that is out.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}},
+    {"type": "function", "function": {
+        "name": "log_shoot", "description": "Log a shoot and create its standard folder (Footage, Audio, Stills, Docs) with a notes file.",
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string"}, "shoot_date": {"type": "string", "description": "YYYY-MM-DD"},
+            "location": {"type": "string"}, "crew": {"type": "string"}, "notes": {"type": "string"}},
+            "required": ["title", "shoot_date"]}}},
+]
